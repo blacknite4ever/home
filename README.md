@@ -25,3 +25,19 @@ make clean && make
 make run          # Boot 80x25 VGA text mode in QEMU
 make run-hires    # Boot with VBE adapter (run 'CONSOLE HIRES' inside Home)
 make floppy       # Build 1.44 MB bootable installer/recovery floppy image
+
+Booting in an Emulator or on Real Hardware
+
+make produces two ready-to-use raw disk images in build/:
+
+    Hard Disk Image (build/home.img — 16 MB): Mount directly as the Primary Master IDE drive (C:) in QEMU, PCem, or 86Box to boot straight into a pre-formatted 4-Floor HouseFS installation.
+
+    1.44 MB Floppy Image (build/home-floppy.img — 1,474,560 bytes):
+
+        In an Emulator (QEMU / PCem / 86Box): Mount as Floppy Drive A: to boot Home's recovery/installer environment, or attach a blank hard disk image as C: and run RUN UTILITY:INSTALL.HXP to partition and install Home onto C:.
+
+        On Real 486+ Hardware: Write build/home-floppy.img directly to a physical 3.5" 1.44 MB floppy disk (dd if=build/home-floppy.img of=/dev/fd0 bs=512 conv=sync on Linux, or RawWrite/WinImage on Windows), boot your machine from A:, and run RUN UTILITY:INSTALL.HXP to install Home onto your IDE hard drive.
+
+License
+
+Copyright (c) 2026 Matthew. Licensed under the PolyForm Noncommercial License 1.0.0.
