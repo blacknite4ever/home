@@ -25,7 +25,7 @@ make clean && make
 make run          # Boot 80x25 VGA text mode in QEMU
 make run-hires    # Boot with VBE adapter (run 'CONSOLE HIRES' inside Home)
 make floppy       # Build 1.44 MB bootable installer/recovery floppy image
-
+```
 Booting in an Emulator or on Real Hardware
 
 make produces two ready-to-use raw disk images in build/:
