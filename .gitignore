@@ -4,3 +4,4 @@ gemini-code-*.sh
 qemu_fault.log
 __pycache__/
 *.pyc
+home.md
