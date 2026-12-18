@@ -40,6 +40,7 @@
 #define SYS_SET_CURSOR       13
 #define SYS_BLIT_SCREEN      16
 #define SYS_GET_CONSOLE_INFO 17
+#define SYS_GET_MOUSE        39
 
 ' Room IDs & Policies
 #define ROOM_UTILITY         0
@@ -91,6 +92,15 @@ Type HxpDirEntry Field = 1
     Flags            As UInteger
 End Type
 
+Type HxpMouseState Field = 1
+    X       As Integer
+    Y       As Integer
+    DX      As Integer
+    DY      As Integer
+    Buttons As UInteger
+    Wheel   As Integer
+End Type
+
 Type HxpBinHeader Field = 1
     Magic(0 To 3)   As UByte
     Version         As UShort
@@ -125,6 +135,9 @@ Dim Shared BrFileCount As Integer
 Dim Shared BrSelFile As Integer
 Dim Shared BrTopFile As Integer
 Dim Shared BrFocusPane As Integer   ' 0 = File List, 1 = Room List
+Dim Shared BrMouseX    As Integer
+Dim Shared BrMouseY    As Integer
+Dim Shared BrMouseBtns As UInteger
 
 ' ============================================================================
 ' INT 0x80 Wrappers
@@ -168,6 +181,10 @@ End Function
 Sub SysSetCursor(ByVal row As Integer, ByVal col As Integer)
     hxp_syscall3(SYS_SET_CURSOR, CUInt(row), CUInt(col), 0)
 End Sub
+
+Function SysGetMouse(ByVal outPtr As HxpMouseState Ptr) As Integer
+    Return hxp_syscall3(SYS_GET_MOUSE, Cast(UInteger, outPtr), 0, 0)
+End Function
 
 Sub SysBlitScreen(ByVal bufPtr As UShort Ptr)
     hxp_syscall3(SYS_BLIT_SCREEN, Cast(UInteger, bufPtr), CUInt(ConCols * ConRows), 0)
@@ -511,6 +528,16 @@ Sub RenderBrowser()
     Scr_FillRow(botRow, 32, barAttr)
     Scr_WriteAt(botRow, 1, @"[1-8/Tab]Room [Enter]View [C]Copy [M]Move [D]Del [R]Ref [Q/Esc]Quit", barAttr)
 
+    ' Draw simple inverted-color software mouse cursor cell
+    If BrMouseX >= 0 And BrMouseX < ConCols And BrMouseY >= 0 And BrMouseY < ConRows Then
+        Dim mOff As Integer = (BrMouseY * ConCols) + BrMouseX
+        Dim mCell As UShort = BrScreen(mOff)
+        Dim mCh As UByte = CUByte(mCell And &hFF)
+        Dim mFg As UByte = CUByte((mCell Shr 8) And &h0F)
+        Dim mBg As UByte = CUByte((mCell Shr 12) And &h07)
+        BrScreen(mOff) = (Cast(UShort, MAKE_COLOR(mBg, mFg And &h07)) Shl 8) Or mCh
+    End If
+
     SysSetCursor(botRow, ConCols - 1)
     SysBlitScreen(@BrScreen(0))
 End Sub
@@ -808,9 +835,49 @@ Sub hxp_main cdecl Alias "hxp_main" ()
     LoadCurrentRoom()
     RenderBrowser()
 
+    Dim ms As HxpMouseState
+    Dim prevBtns As UInteger = 0
     Do
+        Dim needRedraw As Integer = 0
+        If SysGetMouse(@ms) > 0 Then
+            If ms.X <> BrMouseX Or ms.Y <> BrMouseY Then
+                BrMouseX = ms.X
+                BrMouseY = ms.Y
+                needRedraw = 1
+            End If
+            Dim newClick As UInteger = ms.Buttons And (Not prevBtns)
+            prevBtns = ms.Buttons
+            If (newClick And 2) <> 0 Then
+                Exit Do ' Right-click exits browser
+            ElseIf (newClick And 1) <> 0 Then
+                If BrMouseY >= 3 And BrMouseY < 3 + BrListRows Then
+                    Dim relRow As Integer = BrMouseY - 3
+                    If BrMouseX < 15 And relRow < NUM_ROOMS Then
+                        BrCurRoom = relRow
+                        BrSelFile = 0
+                        BrTopFile = 0
+                        BrFocusPane = 1
+                        LoadCurrentRoom()
+                        needRedraw = 1
+                    ElseIf BrMouseX >= 16 Then
+                        Dim clickedFile As Integer = BrTopFile + relRow
+                        If clickedFile < BrFileCount Then
+                            If BrFocusPane = 0 And clickedFile = BrSelFile Then
+                                PreviewSelectedFile()
+                            Else
+                                BrFocusPane = 0
+                                BrSelFile = clickedFile
+                            End If
+                            needRedraw = 1
+                        End If
+                    End If
+                End If
+            End If
+        End If
+
         Dim k As UByte = SysGetKey()
         If k = 0 Then
+            If needRedraw <> 0 Then RenderBrowser()
             SysYield()
             Continue Do
         End If

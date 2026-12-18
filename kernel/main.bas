@@ -54,6 +54,18 @@
 ' PS/2 Keyboard Port
 #define KBD_DATA_PORT    &h60
 
+' 16550 UART Serial Port (COM1, IRQ4)
+#define COM1_BASE        &h3F8
+#define COM1_DATA        &h3F8
+#define COM1_IER         &h3F9
+#define COM1_FCR         &h3FA
+#define COM1_LCR         &h3FB
+#define COM1_MCR         &h3FC
+#define COM1_LSR         &h3FD
+#define COM1_MSR         &h3FE
+#define COM1_SCR         &h3FF
+#define SER_RX_BUF_SIZE  2048
+
 ' Primary IDE/ATA PIO Ports
 #define ATA_DATA         &h1F0
 #define ATA_ERROR        &h1F1
@@ -91,6 +103,7 @@
 #define DRV_ST_LOADED    4
 #define DRV_ST_NO_HW     5
 #define DRV_LOAD_BASE    &hD0000000
+#define DRV_LOAD_LIMIT   &hD0400000
 
 ' PCI Configuration Space (Mechanism #1) & NIC Bridge
 #define PCI_CONFIG_ADDR  &hCF8
@@ -216,6 +229,15 @@
 #define SYS_FILE_WRITE       36
 #define SYS_FILE_SEEK        37
 #define SYS_FILE_CLOSE       38
+#define SYS_GET_MOUSE        39
+#define SYS_AUDIO_WRITE      40
+#define SYS_AUDIO_STOP       41
+#define SYS_AUDIO_FM         42
+#define SYS_AUDIO_STATUS     43
+#define SYS_AUDIO_WRITE      40
+#define SYS_AUDIO_STOP       41
+#define SYS_AUDIO_FM         42
+#define SYS_AUDIO_STATUS     43
 
 #define HFS_MAX_OPEN_FILES   16
 #define HFS_MODE_READ        1
@@ -388,7 +410,7 @@ Type DrvHeader Field = 1
     DataSize      As UInteger
     BssSize       As UInteger
     ApiVersion    As UInteger
-    Reserved      As UInteger
+    LoadBase      As UInteger   ' 0 = default 0xD0000000
 End Type
 
 Type IdeDriveInfo
@@ -407,6 +429,8 @@ Type DrvManifestEntry
     NameBuf(0 To 31) As UByte
     CodeSize      As UInteger
     ApiVersion    As UInteger
+    LoadBase      As UInteger
+    PageCount     As UInteger
 End Type
 
 Type PciDeviceInfo
@@ -432,14 +456,41 @@ Type NicOps Field = 1
     PollFn           As UInteger
 End Type
 
+Type AudioOps Field = 1
+    NameBuf(0 To 15) As UByte
+    IrqLine          As UByte
+    DmaChannel       As UByte
+    Flags            As UShort
+    WritePcmFn       As UInteger
+    StopFn           As UInteger
+    FmWriteFn        As UInteger
+    StatusFn         As UInteger
+End Type
+
 Type DrvKernelApi Field = 1
-    ApiVersion   As UInteger
-    PciRead32    As UInteger
-    PciWrite32   As UInteger
-    AllocDmaPage As UInteger
-    FreeDmaPage  As UInteger
-    RegisterNic  As UInteger
-    GetTicks     As UInteger
+    ApiVersion    As UInteger  ' +0
+    PciRead32     As UInteger  ' +4
+    PciWrite32    As UInteger  ' +8
+    AllocDmaPage  As UInteger  ' +12
+    FreeDmaPage   As UInteger  ' +16
+    RegisterNic   As UInteger  ' +20
+    GetTicks      As UInteger  ' +24
+    RegisterIrq   As UInteger  ' +28
+    InjectMouse   As UInteger  ' +32
+    InjectKey     As UInteger  ' +36
+    RegisterAudio As UInteger  ' +40
+    RegisterUsb   As UInteger  ' +44
+End Type
+
+Type UsbOps Field = 1
+    NameBuf(0 To 15) As UByte
+    IrqLine          As UByte
+    DevCount         As UByte
+    Flags            As UShort
+    PollFn           As UInteger
+    ReadSecFn        As UInteger
+    WriteSecFn       As UInteger
+    InfoFn           As UInteger
 End Type
 
 Type HxpTermCell Field = 1
@@ -490,6 +541,15 @@ Type HxpFloorInfo Field = 1
     UsedSectors  As UInteger
     DirChecksum  As UInteger
     NameBuf(0 To 15) As UByte
+End Type
+
+Type HxpMouseState Field = 1
+    X       As Integer
+    Y       As Integer
+    DX      As Integer
+    DY      As Integer
+    Buttons As UInteger
+    Wheel   As Integer
 End Type
 
 Type FloorMount
@@ -579,6 +639,26 @@ Dim Shared KbdAlt As UByte
 Dim Shared KbdCapsLock As UByte
 Dim Shared KbdExtended As UByte
 
+' PS/2 Mouse State (IRQ12)
+Dim Shared MousePresent As UByte
+Dim Shared MouseCycle   As UByte
+Dim Shared MousePkt(0 To 2) As UByte
+Dim Shared MousePxX     As Integer
+Dim Shared MousePxY     As Integer
+Dim Shared MouseCellX   As Integer
+Dim Shared MouseCellY   As Integer
+Dim Shared MouseDX      As Integer
+Dim Shared MouseDY      As Integer
+Dim Shared MouseButtons As UInteger
+
+' 16550 UART COM1 State (IRQ4)
+Dim Shared SerialPresent As UByte
+Dim Shared SerRxBuf(0 To SER_RX_BUF_SIZE - 1) As UByte
+Dim Shared SerRxHead     As UInteger
+Dim Shared SerRxTail     As UInteger
+Dim Shared SerRxBytes    As UInteger
+Dim Shared SerTxBytes    As UInteger
+
 ' Task 0 Bottom-Line Input Buffer (Row 24)
 Dim Shared InputBuf(0 To INPUT_MAX_LEN) As UByte
 Dim Shared InputLen As UByte
@@ -624,6 +704,11 @@ Dim Shared NicTxPackets As UInteger
 Dim Shared NicRxPackets As UInteger
 Dim Shared NetFrameBuf(0 To 1535) As UByte
 Dim Shared KernelDrvApi As DrvKernelApi
+Dim Shared DrvIrqHandlers(0 To 15) As UInteger
+Dim Shared AudioPresent As UByte
+Dim Shared AudioCur As AudioOps
+Dim Shared UsbPresent As UByte
+Dim Shared UsbCur As UsbOps
 
 ' Shared Kernel Sector & File I/O Scratch Buffers (.bss)
 Dim Shared SectorBuf(0 To 511) As UByte
@@ -2796,9 +2881,147 @@ Function Nic_PollFrame(ByVal outBuf As UByte Ptr, ByVal maxLen As UInteger) As I
     Return n
 End Function
 
-Sub Drv_UnloadSlot(ByVal pageCount As UInteger)
+Sub Pic_SetIrqMask(ByVal irqNum As UInteger, ByVal masked As Integer)
+    If irqNum >= 16 Then Exit Sub
+    If irqNum < 8 Then
+        Dim m As UByte = InB(PIC1_DATA)
+        Dim bitMask As UByte = CUByte(1 Shl irqNum)
+        If masked <> 0 Then m = m Or bitMask Else m = m And (Not bitMask)
+        OutB(PIC1_DATA, m)
+    Else
+        If masked = 0 Then
+            OutB(PIC1_DATA, InB(PIC1_DATA) And (Not &h04))
+        End If
+        Dim m As UByte = InB(PIC2_DATA)
+        Dim bitMask As UByte = CUByte(1 Shl (irqNum - 8))
+        If masked <> 0 Then m = m Or bitMask Else m = m And (Not bitMask)
+        OutB(PIC2_DATA, m)
+    End If
+End Sub
+
+Function DrvApi_RegisterIrq cdecl (ByVal irqNum As UInteger, ByVal handlerFn As UInteger) As Integer
+    If irqNum >= 16 Or irqNum = 0 Or irqNum = 1 Or irqNum = 2 Or irqNum = 12 Then Return 0
+    If handlerFn < DRV_LOAD_BASE Or handlerFn >= DRV_LOAD_LIMIT Then Return 0
+    If DrvIrqHandlers(irqNum) <> 0 Then Return 0
+    DrvIrqHandlers(irqNum) = handlerFn
+    Pic_SetIrqMask(irqNum, 0)
+    Return 1
+End Function
+
+Sub DrvApi_InjectMouse cdecl (ByVal dx As Integer, ByVal dy As Integer, ByVal buttons As UInteger)
+    MousePresent = 1
+    MouseDX += dx
+    MouseDY += dy
+    MouseButtons = buttons And &h07
+    Dim maxPxX As Integer = (CInt(ConCols) * 8) - 1
+    Dim maxPxY As Integer = (CInt(ConRows) * 16) - 1
+    MousePxX += dx
+    MousePxY += dy
+    If MousePxX < 0 Then MousePxX = 0
+    If MousePxX > maxPxX Then MousePxX = maxPxX
+    If MousePxY < 0 Then MousePxY = 0
+    If MousePxY > maxPxY Then MousePxY = maxPxY
+    MouseCellX = MousePxX \ 8
+    MouseCellY = MousePxY \ 16
+End Sub
+
+Declare Sub Kbd_Enqueue(ByVal code As UByte)
+
+Sub DrvApi_InjectKey cdecl (ByVal keyByte As UByte)
+    If keyByte <> 0 Then Kbd_Enqueue(keyByte)
+End Sub
+
+Function DrvApi_RegisterAudio cdecl (ByVal opsPtr As AudioOps Ptr) As Integer
+    If opsPtr = 0 Or AudioPresent <> 0 Then Return 0
+    MemCopyBytes(Cast(UByte Ptr, @AudioCur), Cast(UByte Ptr, opsPtr), SizeOf(AudioOps))
+    AudioPresent = 1
+    Return 1
+End Function
+
+Function DrvApi_RegisterUsb cdecl (ByVal opsPtr As UsbOps Ptr) As Integer
+    If opsPtr = 0 Or UsbPresent <> 0 Then Return 0
+    MemCopyBytes(Cast(UByte Ptr, @UsbCur), Cast(UByte Ptr, opsPtr), SizeOf(UsbOps))
+    UsbPresent = 1
+    Return 1
+End Function
+
+Sub Usb_Poll()
+    If UsbPresent = 0 Or UsbCur.PollFn = 0 Then Exit Sub
+    Dim fnPoll As Sub cdecl ()
+    fnPoll = Cast(Any Ptr, UsbCur.PollFn)
+    fnPoll()
+End Sub
+
+Function Usb_ReadSector(ByVal lba As UInteger, ByVal dstBuf As UByte Ptr) As Integer
+    If UsbPresent = 0 Or UsbCur.ReadSecFn = 0 Then Return 0
+    Dim fnRd As Function cdecl (ByVal l As UInteger, ByVal b As UByte Ptr) As Integer
+    fnRd = Cast(Any Ptr, UsbCur.ReadSecFn)
+    Return fnRd(lba, dstBuf)
+End Function
+
+Function Usb_WriteSector(ByVal lba As UInteger, ByVal srcBuf As UByte Ptr) As Integer
+    If UsbPresent = 0 Or UsbCur.WriteSecFn = 0 Then Return 0
+    Dim fnWr As Function cdecl (ByVal l As UInteger, ByVal b As UByte Ptr) As Integer
+    fnWr = Cast(Any Ptr, UsbCur.WriteSecFn)
+    Return fnWr(lba, srcBuf)
+End Function
+
+Function Usb_GetInfo(ByVal what As UInteger) As UInteger
+    If UsbPresent = 0 Or UsbCur.InfoFn = 0 Then Return 0
+    Dim fnInf As Function cdecl (ByVal w As UInteger) As UInteger
+    fnInf = Cast(Any Ptr, UsbCur.InfoFn)
+    Return fnInf(what)
+End Function
+
+Function Drv_RangeFree(ByVal loadBase As UInteger, ByVal pageCount As UInteger) As Integer
+    Dim reqEnd As UInteger = loadBase + (pageCount * PAGE_SIZE)
+    If (loadBase And &hFFF) <> 0 Then Return 0
+    If loadBase < DRV_LOAD_BASE Or reqEnd < loadBase Or reqEnd > DRV_LOAD_LIMIT Then Return 0
+    For i As Integer = 0 To DRV_MAX_MANIFEST - 1
+        If DrvList(i).Status = DRV_ST_LOADED AndAlso DrvList(i).PageCount > 0 Then
+            Dim uStart As UInteger = DrvList(i).LoadBase
+            Dim uEnd   As UInteger = uStart + (DrvList(i).PageCount * PAGE_SIZE)
+            If loadBase < uEnd And reqEnd > uStart Then Return 0
+        End If
+    Next
+    Return 1
+End Function
+
+Sub Drv_UnloadSlot(ByVal loadBase As UInteger, ByVal pageCount As UInteger)
+    Dim endAddr As UInteger = loadBase + (pageCount * PAGE_SIZE)
+    For irq As UInteger = 0 To 15
+        If DrvIrqHandlers(irq) >= loadBase And DrvIrqHandlers(irq) < endAddr Then
+            DrvIrqHandlers(irq) = 0
+            If irq <> 0 And irq <> 1 And irq <> 2 And irq <> 4 And irq <> 12 Then
+                Pic_SetIrqMask(irq, 1)
+            End If
+        End If
+    Next
+    If NicPresent <> 0 AndAlso _
+       ((NicCur.SendFn >= loadBase And NicCur.SendFn < endAddr) Or _
+        (NicCur.PollFn >= loadBase And NicCur.PollFn < endAddr)) Then
+        NicPresent    = 0
+        NicCur.SendFn = 0
+        NicCur.PollFn = 0
+    End If
+    If AudioPresent <> 0 AndAlso _
+       AudioCur.WritePcmFn >= loadBase And AudioCur.WritePcmFn < endAddr Then
+        AudioPresent        = 0
+        AudioCur.WritePcmFn = 0
+        AudioCur.StopFn     = 0
+        AudioCur.FmWriteFn  = 0
+        AudioCur.StatusFn   = 0
+    End If
+    If UsbPresent <> 0 AndAlso _
+       UsbCur.PollFn >= loadBase And UsbCur.PollFn < endAddr Then
+        UsbPresent        = 0
+        UsbCur.PollFn     = 0
+        UsbCur.ReadSecFn  = 0
+        UsbCur.WriteSecFn = 0
+        UsbCur.InfoFn     = 0
+    End If
     For pg As UInteger = 0 To pageCount - 1
-        Dim vAddr As UInteger = DRV_LOAD_BASE + (pg * PAGE_SIZE)
+        Dim vAddr As UInteger = loadBase + (pg * PAGE_SIZE)
         Dim pAddr As UInteger = Vmm_GetPhysAddr(KernelPdVirt, vAddr)
         If pAddr <> 0 Then
             Vmm_UnmapPage(KernelPdVirt, vAddr)
@@ -2830,34 +3053,48 @@ Sub Blueprint_ValidateDriver(ByVal idx As Integer)
         Exit Sub
     End If
 
-    DrvList(idx).CodeSize   = hdr->CodeSize
-    DrvList(idx).ApiVersion = hdr->ApiVersion
+    Dim loadBase As UInteger = hdr->LoadBase
+    If loadBase = 0 Then loadBase = DRV_LOAD_BASE
 
-    ' If a NIC driver is already active at DRV_LOAD_BASE, keep this one verified only
-    If DrvLoadedPages > 0 Then
-        DrvList(idx).Status = DRV_ST_OK
-        Exit Sub
-    End If
-
-    ' Populate Kernel-to-Driver API table
-    KernelDrvApi.ApiVersion   = DRV_API_VERSION
-    KernelDrvApi.PciRead32    = Cast(UInteger, @Pci_ReadConfig32)
-    KernelDrvApi.PciWrite32   = Cast(UInteger, @Pci_WriteConfig32)
-    KernelDrvApi.AllocDmaPage = Cast(UInteger, @DrvApi_AllocDmaPage)
-    KernelDrvApi.FreeDmaPage  = Cast(UInteger, @DrvApi_FreeDmaPage)
-    KernelDrvApi.RegisterNic  = Cast(UInteger, @DrvApi_RegisterNic)
-    KernelDrvApi.GetTicks     = Cast(UInteger, @DrvApi_GetTicks)
-
-    ' Map & copy Ring 0 driver image into DRV_LOAD_BASE (0xD0000000+)
     Dim totalBytes As UInteger = payloadBytes + hdr->BssSize
     Dim pageCount As UInteger = (totalBytes + PAGE_SIZE - 1) \ PAGE_SIZE
     If pageCount = 0 Then pageCount = 1
 
+    DrvList(idx).CodeSize   = hdr->CodeSize
+    DrvList(idx).ApiVersion = hdr->ApiVersion
+    DrvList(idx).LoadBase   = loadBase
+    DrvList(idx).PageCount  = 0
+
+    ' Keep verified-only if requested virtual slot overlaps an already-loaded .DRV
+    If Drv_RangeFree(loadBase, pageCount) = 0 Then
+        If (loadBase And &hFFF) <> 0 Or loadBase < DRV_LOAD_BASE Or (loadBase + pageCount * PAGE_SIZE) > DRV_LOAD_LIMIT Then
+            DrvList(idx).Status = DRV_ST_BAD_ABI
+        Else
+            DrvList(idx).Status = DRV_ST_OK
+        End If
+        Exit Sub
+    End If
+
+    ' Populate extended Kernel-to-Driver API table (+0..+24 unchanged)
+    KernelDrvApi.ApiVersion    = DRV_API_VERSION
+    KernelDrvApi.PciRead32     = Cast(UInteger, @Pci_ReadConfig32)
+    KernelDrvApi.PciWrite32    = Cast(UInteger, @Pci_WriteConfig32)
+    KernelDrvApi.AllocDmaPage  = Cast(UInteger, @DrvApi_AllocDmaPage)
+    KernelDrvApi.FreeDmaPage   = Cast(UInteger, @DrvApi_FreeDmaPage)
+    KernelDrvApi.RegisterNic   = Cast(UInteger, @DrvApi_RegisterNic)
+    KernelDrvApi.GetTicks      = Cast(UInteger, @DrvApi_GetTicks)
+    KernelDrvApi.RegisterIrq   = Cast(UInteger, @DrvApi_RegisterIrq)
+    KernelDrvApi.InjectMouse   = Cast(UInteger, @DrvApi_InjectMouse)
+    KernelDrvApi.InjectKey     = Cast(UInteger, @DrvApi_InjectKey)
+    KernelDrvApi.RegisterAudio = Cast(UInteger, @DrvApi_RegisterAudio)
+    KernelDrvApi.RegisterUsb   = Cast(UInteger, @DrvApi_RegisterUsb)
+
+    ' Map & copy Ring 0 driver image into its requested virtual slot
     For pg As UInteger = 0 To pageCount - 1
         Dim physF As UInteger = Pmm_AllocLowFrame()
-        If physF = 0 Or Vmm_MapPage(KernelPdVirt, DRV_LOAD_BASE + (pg * PAGE_SIZE), physF, PAGE_WRITABLE) = 0 Then
+        If physF = 0 Or Vmm_MapPage(KernelPdVirt, loadBase + (pg * PAGE_SIZE), physF, PAGE_WRITABLE) = 0 Then
             If physF <> 0 Then Pmm_FreeFrame(physF)
-            Drv_UnloadSlot(pg)
+            Drv_UnloadSlot(loadBase, pg)
             DrvList(idx).Status = DRV_ST_BAD_ABI
             Exit Sub
         End If
@@ -2865,18 +3102,19 @@ Sub Blueprint_ValidateDriver(ByVal idx As Integer)
         If srcOff < payloadBytes Then
             Dim chunk As UInteger = payloadBytes - srcOff
             If chunk > PAGE_SIZE Then chunk = PAGE_SIZE
-            MemCopyBytes(Cast(UByte Ptr, DRV_LOAD_BASE + srcOff), @FileIoBuf(32 + srcOff), chunk)
+            MemCopyBytes(Cast(UByte Ptr, loadBase + srcOff), @FileIoBuf(32 + srcOff), chunk)
         End If
     Next
 
     ' Invoke Ring 0 driver init(api); roll back cleanly if hardware is not present
     Dim initFn As Function cdecl (ByVal api As DrvKernelApi Ptr) As Integer
-    initFn = Cast(Any Ptr, DRV_LOAD_BASE + hdr->EntryOffset)
+    initFn = Cast(Any Ptr, loadBase + hdr->EntryOffset)
     If initFn(@KernelDrvApi) <> 0 Then
-        DrvLoadedPages      = pageCount
-        DrvList(idx).Status = DRV_ST_LOADED
+        DrvLoadedPages         += pageCount
+        DrvList(idx).PageCount  = pageCount
+        DrvList(idx).Status     = DRV_ST_LOADED
     Else
-        Drv_UnloadSlot(pageCount)
+        Drv_UnloadSlot(loadBase, pageCount)
         DrvList(idx).Status = DRV_ST_NO_HW
     End If
 End Sub
@@ -2952,6 +3190,8 @@ Function Blueprint_Load() As Integer
                         DrvList(DrvCount).Status     = DRV_ST_NONE
                         DrvList(DrvCount).CodeSize   = 0
                         DrvList(DrvCount).ApiVersion = 0
+                        DrvList(DrvCount).LoadBase   = 0
+                        DrvList(DrvCount).PageCount  = 0
                         DrvCount += 1
                     End If
                 End If
@@ -3685,8 +3925,8 @@ Sub Pic_Remap()
     OutB(PIC1_DATA, &h01) : IoWait()
     OutB(PIC2_DATA, &h01) : IoWait()
 
-    OutB(PIC1_DATA, &hFC)
-    OutB(PIC2_DATA, &hFF)
+    OutB(PIC1_DATA, &hE8)   ' Unmask IRQ0 (PIT), IRQ1 (KBD), IRQ2 (cascade), IRQ4 (COM1)
+    OutB(PIC2_DATA, &hEF)   ' Unmask IRQ12 (PS/2 Mouse)
 End Sub
 
 Sub Pit_Init(ByVal hz As UInteger)
@@ -3844,6 +4084,187 @@ Sub Kbd_OnIrq()
 End Sub
 
 ' ============================================================================
+' ============================================================================
+' PS/2 Auxiliary Mouse Driver (8042 Controller, IRQ12)
+' ============================================================================
+Sub Mouse_WaitWrite()
+    For i As UInteger = 0 To 100000
+        If (InB(&h64) And &h02) = 0 Then Exit Sub
+    Next
+End Sub
+
+Sub Mouse_WaitRead()
+    For i As UInteger = 0 To 100000
+        If (InB(&h64) And &h01) <> 0 Then Exit Sub
+    Next
+End Sub
+
+Sub Mouse_Write(ByVal value As UByte)
+    Mouse_WaitWrite()
+    OutB(&h64, &hD4)
+    Mouse_WaitWrite()
+    OutB(KBD_DATA_PORT, value)
+End Sub
+
+Function Mouse_Read() As UByte
+    Mouse_WaitRead()
+    Return InB(KBD_DATA_PORT)
+End Function
+
+Sub Mouse_Init()
+    MouseCycle = 0
+    If MousePresent = 0 Then
+        MousePxX     = 320
+        MousePxY     = 200
+        MouseCellX   = 40
+        MouseCellY   = 12
+        MouseDX      = 0
+        MouseDY      = 0
+        MouseButtons = 0
+    End If
+
+    ' Enable auxiliary PS/2 device
+    Mouse_WaitWrite()
+    OutB(&h64, &hA8)
+
+    ' Enable IRQ12 in 8042 Controller Configuration Byte (bit 1)
+    Mouse_WaitWrite()
+    OutB(&h64, &h20)
+    Dim cfg As UByte = Mouse_Read()
+    cfg = (cfg Or &h02) And (Not &h20)
+    Mouse_WaitWrite()
+    OutB(&h64, &h60)
+    Mouse_WaitWrite()
+    OutB(KBD_DATA_PORT, cfg)
+
+    ' Use defaults & enable data reporting
+    Mouse_Write(&hF6)
+    If Mouse_Read() <> &hFA Then Exit Sub
+    Mouse_Write(&hF4)
+    If Mouse_Read() <> &hFA Then Exit Sub
+
+    MousePresent = 1
+End Sub
+
+Sub Mouse_OnIrq()
+    Dim b As UByte = InB(KBD_DATA_PORT)
+    If MouseCycle = 0 Then
+        If (b And &h08) = 0 Then Exit Sub ' sync bit must be 1 on byte 0
+        MousePkt(0) = b
+        MouseCycle = 1
+        Exit Sub
+    ElseIf MouseCycle = 1 Then
+        MousePkt(1) = b
+        MouseCycle = 2
+        Exit Sub
+    End If
+
+    MousePkt(2) = b
+    MouseCycle = 0
+
+    Dim flags As UByte = MousePkt(0)
+    If (flags And &hC0) <> 0 Then Exit Sub ' discard overflow packets
+
+    Dim dx As Integer = CInt(MousePkt(1))
+    Dim dy As Integer = CInt(MousePkt(2))
+    If (flags And &h10) <> 0 Then dx -= 256
+    If (flags And &h20) <> 0 Then dy -= 256
+
+    MouseDX += dx
+    MouseDY -= dy
+    MouseButtons = CUInt(flags And &h07)
+
+    Dim maxPxX As Integer = (CInt(ConCols) * 8) - 1
+    Dim maxPxY As Integer = (CInt(ConRows) * 16) - 1
+    MousePxX += dx
+    MousePxY -= dy
+    If MousePxX < 0 Then MousePxX = 0
+    If MousePxX > maxPxX Then MousePxX = maxPxX
+    If MousePxY < 0 Then MousePxY = 0
+    If MousePxY > maxPxY Then MousePxY = maxPxY
+
+    MouseCellX = MousePxX \ 8
+    MouseCellY = MousePxY \ 16
+End Sub
+
+' ============================================================================
+' 16550 UART Serial Driver (COM1 0x3F8, 115200 8N1, IRQ4)
+' ============================================================================
+Sub Serial_Init()
+    SerialPresent = 0
+    If DrvIrqHandlers(4) <> 0 Then Exit Sub
+    SerRxHead     = 0
+    SerRxTail     = 0
+    SerRxBytes    = 0
+    SerTxBytes    = 0
+
+    ' Scratch-register loopback probe to verify a UART is actually present
+    OutB(COM1_SCR, &h5A)
+    If InB(COM1_SCR) <> &h5A Then Exit Sub
+    OutB(COM1_SCR, &hA5)
+    If InB(COM1_SCR) <> &hA5 Then Exit Sub
+
+    OutB(COM1_IER, &h00)   ' Disable UART interrupts during init
+    OutB(COM1_LCR, &h80)   ' Enable DLAB to set baud rate divisor
+    OutB(COM1_DATA, &h01)  ' Divisor = 1 (115200 baud)
+    OutB(COM1_IER, &h00)
+    OutB(COM1_LCR, &h03)   ' 8 bits, no parity, 1 stop bit (8N1)
+    OutB(COM1_FCR, &hC7)   ' Enable FIFO, clear TX/RX, 14-byte threshold
+    OutB(COM1_MCR, &h0B)   ' IRQs enabled, RTS/DSR set
+    OutB(COM1_IER, &h01)   ' Enable Received Data Available interrupt
+
+    SerialPresent = 1
+End Sub
+
+Sub Serial_OnIrq()
+    If SerialPresent = 0 Then Exit Sub
+    While (InB(COM1_LSR) And &h01) <> 0
+        Dim b As UByte = InB(COM1_DATA)
+        Dim nxt As UInteger = (SerRxHead + 1) Mod SER_RX_BUF_SIZE
+        If nxt <> SerRxTail Then
+            SerRxBuf(SerRxHead) = b
+            SerRxHead = nxt
+            SerRxBytes += 1
+        End If
+    Wend
+End Sub
+
+Function Serial_ReadByte() As Integer
+    If SerRxHead = SerRxTail Then Return -1
+    Dim b As UByte = SerRxBuf(SerRxTail)
+    SerRxTail = (SerRxTail + 1) Mod SER_RX_BUF_SIZE
+    Return CInt(b)
+End Function
+
+Function Serial_ReadByteTimeout(ByVal timeoutTicks As UInteger) As Integer
+    Dim tStart As UInteger = SystemTicks
+    Do
+        Dim v As Integer = Serial_ReadByte()
+        If v >= 0 Then Return v
+        If (SystemTicks - tStart) >= timeoutTicks Then Return -1
+        Cpu_Halt()
+    Loop
+End Function
+
+Sub Serial_PutByte(ByVal b As UByte)
+    If SerialPresent = 0 Then Exit Sub
+    For tries As UInteger = 0 To 100000
+        If (InB(COM1_LSR) And &h20) <> 0 Then Exit For
+    Next
+    OutB(COM1_DATA, b)
+    SerTxBytes += 1
+End Sub
+
+Sub Serial_Print(ByVal s As ZString Ptr)
+    If s = 0 Or SerialPresent = 0 Then Exit Sub
+    Dim p As UByte Ptr = Cast(UByte Ptr, s)
+    Dim i As Integer = 0
+    While p[i] <> 0
+        Serial_PutByte(p[i])
+        i += 1
+    Wend
+End Sub
+
 ' Interrupt & Syscall Dispatchers (Called from kernel/isr.asm)
 ' ============================================================================
 Function isr_handler cdecl Alias "isr_handler" (ByVal frame As InterruptFrame Ptr) As UInteger
@@ -3911,6 +4332,14 @@ Function irq_handler cdecl Alias "irq_handler" (ByVal frame As InterruptFrame Pt
         Return nextEsp
     ElseIf irqNum = 1 Then
         Kbd_OnIrq()
+    ElseIf irqNum = 12 Then
+        Mouse_OnIrq()
+    ElseIf irqNum < 16 AndAlso DrvIrqHandlers(irqNum) <> 0 Then
+        Dim fnIrq As Sub cdecl (ByVal irq As UInteger)
+        fnIrq = Cast(Any Ptr, DrvIrqHandlers(irqNum))
+        fnIrq(irqNum)
+    ElseIf irqNum = 4 Then
+        Serial_OnIrq()
     End If
 
     If irqNum >= 8 Then
@@ -4190,6 +4619,17 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
                 frame->eax = 0
             End If
         End If
+        If slot = 4 And ValidateUserRange(pdPhys, outPtr, SizeOf(HxpDriveInfo), 1) <> 0 Then
+            Dim dInfo As HxpDriveInfo
+            Dim uSecs As UInteger = Usb_GetInfo(1)
+            dInfo.Present      = IIf(UsbPresent <> 0 And uSecs > 0, 1, 0)
+            dInfo.Letter       = 85 ' 'U'
+            dInfo.TotalSectors = uSecs
+            dInfo.BootDrive    = CUInt(BootDriveNum)
+            If CopyToUser(outPtr, Cast(UByte Ptr, @dInfo), SizeOf(HxpDriveInfo), pdPhys) <> 0 Then
+                frame->eax = 0
+            End If
+        End If
     ElseIf sysNum = SYS_DISK_WRITE_SEC Then
         Dim slot As Integer = CInt(frame->ebx)
         Dim lba As UInteger = frame->ecx
@@ -4197,6 +4637,9 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
         frame->eax = &hFFFFFFFF
         If slot >= 0 And slot < MAX_IDE_DRIVES And CopyFromUser(@SectorBuf(0), srcPtr, 512, pdPhys) <> 0 Then
             If Ata_WriteDriveSector(slot, lba, @SectorBuf(0)) <> 0 Then frame->eax = 0
+        End If
+        If slot = 4 And CopyFromUser(@SectorBuf(0), srcPtr, 512, pdPhys) <> 0 Then
+            If Usb_WriteSector(lba, @SectorBuf(0)) <> 0 Then frame->eax = 0
         End If
     ElseIf sysNum = SYS_DISK_READ_SEC Then
         Dim slot As Integer = CInt(frame->ebx)
@@ -4207,6 +4650,12 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
             If slot = &hFF Then
                 If lba < RamdiskSecs Then
                     If CopyToUser(dstPtr, Cast(UByte Ptr, FLOPPY_RD_VIRT + (lba * 512)), 512, pdPhys) <> 0 Then
+                        frame->eax = 0
+                    End If
+                End If
+            ElseIf slot = 4 Then
+                If Usb_ReadSector(lba, @SectorBuf(0)) <> 0 Then
+                    If CopyToUser(dstPtr, @SectorBuf(0), 512, pdPhys) <> 0 Then
                         frame->eax = 0
                     End If
                 End If
@@ -4476,6 +4925,96 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
         If HouseFS_IsOwner(fd, tid) <> 0 Then
             If HouseFS_StreamClose(fd) = 0 Then frame->eax = 0
         End If
+    ElseIf sysNum = SYS_GET_MOUSE Then
+        frame->eax = &hFFFFFFFF
+        If ValidateUserRange(pdPhys, frame->ebx, SizeOf(HxpMouseState), 1) <> 0 Then
+            Dim ms As HxpMouseState
+            ms.X       = MouseCellX
+            ms.Y       = MouseCellY
+            ms.DX      = MouseDX
+            ms.DY      = MouseDY
+            ms.Buttons = MouseButtons
+            ms.Wheel   = 0
+            MouseDX = 0
+            MouseDY = 0
+            If CopyToUser(frame->ebx, Cast(UByte Ptr, @ms), SizeOf(HxpMouseState), pdPhys) <> 0 Then
+                frame->eax = CUInt(MousePresent)
+            End If
+        End If
+    ElseIf sysNum = SYS_AUDIO_WRITE Then
+        frame->eax = &hFFFFFFFF
+        Dim pcmLen As UInteger = frame->ecx
+        If AudioPresent <> 0 AndAlso AudioCur.WritePcmFn <> 0 Then
+            If pcmLen = 0 Then
+                frame->eax = 0
+            ElseIf pcmLen <= 4096 AndAlso CopyFromUser(@FileIoBuf(0), frame->ebx, pcmLen, pdPhys) <> 0 Then
+                Dim fnWr As Function cdecl (ByVal p As UByte Ptr, ByVal l As UInteger, ByVal fmt As UInteger) As Integer
+                fnWr = Cast(Any Ptr, AudioCur.WritePcmFn)
+                Dim qn As Integer = fnWr(@FileIoBuf(0), pcmLen, frame->edx)
+                If qn >= 0 Then frame->eax = CUInt(qn)
+            End If
+        End If
+    ElseIf sysNum = SYS_AUDIO_STOP Then
+        frame->eax = &hFFFFFFFF
+        If AudioPresent <> 0 AndAlso AudioCur.StopFn <> 0 Then
+            Dim fnStp As Sub cdecl ()
+            fnStp = Cast(Any Ptr, AudioCur.StopFn)
+            fnStp()
+            frame->eax = 0
+        End If
+    ElseIf sysNum = SYS_AUDIO_FM Then
+        frame->eax = &hFFFFFFFF
+        If AudioPresent <> 0 AndAlso AudioCur.FmWriteFn <> 0 Then
+            Dim fnFm As Sub cdecl (ByVal reg As UInteger, ByVal value As UByte)
+            fnFm = Cast(Any Ptr, AudioCur.FmWriteFn)
+            fnFm(frame->ebx And &h1FF, CUByte(frame->ecx And &hFF))
+            frame->eax = 0
+        End If
+    ElseIf sysNum = SYS_AUDIO_STATUS Then
+        If AudioPresent <> 0 AndAlso AudioCur.StatusFn <> 0 Then
+            Dim fnSt As Function cdecl () As UInteger
+            fnSt = Cast(Any Ptr, AudioCur.StatusFn)
+            frame->eax = fnSt()
+        Else
+            frame->eax = 0
+        End If
+    ElseIf sysNum = SYS_AUDIO_WRITE Then
+        frame->eax = &hFFFFFFFF
+        Dim pcmLen As UInteger = frame->ecx
+        If AudioPresent <> 0 AndAlso AudioCur.WritePcmFn <> 0 Then
+            If pcmLen = 0 Then
+                frame->eax = 0
+            ElseIf pcmLen <= 4096 AndAlso CopyFromUser(@FileIoBuf(0), frame->ebx, pcmLen, pdPhys) <> 0 Then
+                Dim fnWr As Function cdecl (ByVal p As UByte Ptr, ByVal l As UInteger, ByVal fmt As UInteger) As Integer
+                fnWr = Cast(Any Ptr, AudioCur.WritePcmFn)
+                Dim qn As Integer = fnWr(@FileIoBuf(0), pcmLen, frame->edx)
+                If qn >= 0 Then frame->eax = CUInt(qn)
+            End If
+        End If
+    ElseIf sysNum = SYS_AUDIO_STOP Then
+        frame->eax = &hFFFFFFFF
+        If AudioPresent <> 0 AndAlso AudioCur.StopFn <> 0 Then
+            Dim fnStp As Sub cdecl ()
+            fnStp = Cast(Any Ptr, AudioCur.StopFn)
+            fnStp()
+            frame->eax = 0
+        End If
+    ElseIf sysNum = SYS_AUDIO_FM Then
+        frame->eax = &hFFFFFFFF
+        If AudioPresent <> 0 AndAlso AudioCur.FmWriteFn <> 0 Then
+            Dim fnFm As Sub cdecl (ByVal reg As UInteger, ByVal value As UByte)
+            fnFm = Cast(Any Ptr, AudioCur.FmWriteFn)
+            fnFm(frame->ebx And &h1FF, CUByte(frame->ecx And &hFF))
+            frame->eax = 0
+        End If
+    ElseIf sysNum = SYS_AUDIO_STATUS Then
+        If AudioPresent <> 0 AndAlso AudioCur.StatusFn <> 0 Then
+            Dim fnSt As Function cdecl () As UInteger
+            fnSt = Cast(Any Ptr, AudioCur.StatusFn)
+            frame->eax = fnSt()
+        Else
+            frame->eax = 0
+        End If
     Else
         frame->eax = &hFFFFFFFF
     End If
@@ -4541,6 +5080,38 @@ End Sub
 Sub Cmd_LookDrive(ByVal driveLetter As UByte)
     Dim uLetter As UByte = driveLetter
     If uLetter >= 97 And uLetter <= 122 Then uLetter -= 32
+    If uLetter = 85 Then
+        Dim uSecs As UInteger = Usb_GetInfo(1)
+        If UsbPresent = 0 Or uSecs = 0 Then
+            VCon_PrintLine(0, @"GARAGE: Drive U: (USB Mass Storage) not detected.")
+            Exit Sub
+        End If
+        VCon_Print(0, @"GARAGE: Drive U: USB Mass Storage | ")
+        VCon_PrintUInt(0, uSecs \ 2)
+        VCon_Print(0, @" KB (")
+        VCon_PrintUInt(0, uSecs)
+        VCon_PrintLine(0, @" sec)")
+        If Usb_ReadSector(0, @SectorBuf(0)) = 0 Then
+            VCon_PrintLine(0, @"  [ERR] Failed reading USB sector 0 (MBR).")
+            Exit Sub
+        End If
+        If SectorBuf(510) <> &h55 Or SectorBuf(511) <> &hAA Then
+            VCon_PrintLine(0, @"  Status: Blank / Unformatted (no MBR signature 0x55AA).")
+            Exit Sub
+        End If
+        Dim uParts(0 To 3) As MbrPartEntry
+        MemCopyBytes(Cast(UByte Ptr, @uParts(0)), @SectorBuf(446), 64)
+        For p As Integer = 0 To 3
+            If uParts(p).SectorCount > 0 Then
+                VCon_Print(0, @"  Part ") : VCon_PrintUInt(0, CUInt(p + 1))
+                VCon_Print(0, @": Type=") : VCon_PrintHex(0, CUInt(uParts(p).PartType))
+                VCon_Print(0, @" LBA=") : VCon_PrintUInt(0, uParts(p).StartLba)
+                VCon_Print(0, @" Size=") : VCon_PrintUInt(0, uParts(p).SectorCount \ 2)
+                VCon_PrintLine(0, @" KB")
+            End If
+        Next
+        Exit Sub
+    End If
     Dim slot As Integer = -1
     For d As Integer = 0 To MAX_IDE_DRIVES - 1
         If IdeDrives(d).Letter = uLetter Then
@@ -4624,7 +5195,9 @@ Sub Cmd_Drivers()
         VCon_Print(0, Cast(ZString Ptr, @DrvList(d).NameBuf(0)))
         VCon_Print(0, @" -> ")
         If DrvList(d).Status = DRV_ST_LOADED Then
-            VCon_Print(0, @"LOADED @0xD0000000 (")
+            VCon_Print(0, @"LOADED @")
+            VCon_PrintHex(0, DrvList(d).LoadBase)
+            VCon_Print(0, @" (")
             VCon_PrintUInt(0, DrvList(d).CodeSize)
             VCon_PrintLine(0, @" B)")
         ElseIf DrvList(d).Status = DRV_ST_NO_HW Then
@@ -4690,6 +5263,8 @@ Sub Cmd_Pci()
             VCon_PrintLine(0, @"Storage Controller")
         ElseIf PciDevs(i).ClassCode = &h03 Then
             VCon_PrintLine(0, @"Display Controller")
+        ElseIf PciDevs(i).ClassCode = &h0C And PciDevs(i).SubClass = &h03 And PciDevs(i).ProgIf = &h00 Then
+            VCon_PrintLine(0, @"UHCI USB 1.1 Controller")
         ElseIf PciDevs(i).ClassCode = &h06 Then
             VCon_PrintLine(0, @"PCI Bridge")
         Else
@@ -4918,6 +5493,54 @@ Sub Cmd_Net(ByVal argPtr As UByte Ptr)
     VCon_PrintLine(0, @"Usage: NET [DHCP | IP <ip> [mask] [gw] [dns] | DNS <ip> | TEST | POLL]")
 End Sub
 
+Sub Cmd_Usb(ByVal argPtr As UByte Ptr)
+    If UsbPresent = 0 Then
+        VCon_PrintLine(0, @"USB: No active controller (check 'PCI' and 'DRIVERS').")
+        Exit Sub
+    End If
+    If argPtr <> 0 AndAlso StrStartsWithI(argPtr, @"read ") <> 0 Then
+        Dim p As UByte Ptr = argPtr + 5
+        While p[0] = 32 Or p[0] = 9 : p += 1 : Wend
+        Dim lba As UInteger = 0
+        While p[0] >= 48 And p[0] <= 57
+            lba = (lba * 10) + CUInt(p[0] - 48)
+            p += 1
+        Wend
+        If Usb_ReadSector(lba, @SectorBuf(0)) = 0 Then
+            VCon_PrintLine(0, @"USB READ: Failed (no USB drive or LBA out of range).")
+            Exit Sub
+        End If
+        VCon_Print(0, @"USB Sector ") : VCon_PrintUInt(0, lba) : VCon_PrintLine(0, @" (first 64 B):")
+        For row As Integer = 0 To 3
+            VCon_Print(0, @"  ")
+            For b As Integer = 0 To 15
+                VCon_PrintHexByte(0, SectorBuf((row * 16) + b))
+                VCon_PutChar(0, 32)
+            Next
+            For b As Integer = 0 To 15
+                Dim ch As UByte = SectorBuf((row * 16) + b)
+                If ch >= 32 And ch <= 126 Then VCon_PutChar(0, ch) Else VCon_PutChar(0, 46)
+            Next
+            VCon_NewLine(0)
+        Next
+        Exit Sub
+    End If
+    Dim st As UInteger = Usb_GetInfo(0)
+    Dim uSecs As UInteger = Usb_GetInfo(1)
+    VCon_Print(0, @"USB: ") : VCon_Print(0, Cast(ZString Ptr, @UsbCur.NameBuf(0)))
+    VCon_Print(0, @" @0x") : VCon_PrintHexWord(0, CUShort((st Shr 16) And &hFFFF))
+    VCon_Print(0, @" | Devs=") : VCon_PrintUInt(0, (st Shr 8) And &hFF)
+    VCon_Print(0, @" | KBD=") : If (st And 2) <> 0 Then VCon_Print(0, @"YES") Else VCon_Print(0, @"NO")
+    VCon_Print(0, @" | MOUSE=") : If (st And 4) <> 0 Then VCon_Print(0, @"YES") Else VCon_Print(0, @"NO")
+    VCon_Print(0, @" | MSC=")
+    If (st And 8) <> 0 Then
+        VCon_PrintUInt(0, uSecs \ 2)
+        VCon_PrintLine(0, @" KB (LOOK U:)")
+    Else
+        VCon_PrintLine(0, @"NO")
+    End If
+End Sub
+
 Sub Cmd_Rooms()
     VCon_PrintLine(0, @"ROOM       FLOOR     POLICY")
     VCon_PrintLine(0, @"UTILITY:   Basement  Read-Only, Executable (core system programs)")
@@ -4991,6 +5614,11 @@ Sub Cmd_Dir(ByVal argPtr As UByte Ptr)
                 VCon_PrintLine(0, @" KB)")
             End If
         Next
+        If UsbPresent <> 0 AndAlso Usb_GetInfo(1) > 0 Then
+            VCon_Print(0, @"  DRIVE_U  (USB Mass Storage, ")
+            VCon_PrintUInt(0, Usb_GetInfo(1) \ 2)
+            VCon_PrintLine(0, @" KB)")
+        End If
     End If
 End Sub
 
@@ -5251,8 +5879,10 @@ Sub kernel_main cdecl Alias "kernel_main" ()
         VCon_PrintLine(0, @"Storage: [WARN] No IDE/ATA Primary Master detected.")
     End If
 
-    ' Flush stale PS/2 byte before enabling IRQs
+    ' Flush stale PS/2 byte and initialize PS/2 Mouse (IRQ12)
     Dim discard As UByte = InB(KBD_DATA_PORT)
+    Mouse_Init()
+    Serial_Init()
 
     HiRes_Detect()
     If ConsoleHiResCfg <> 0 And HiResAvailable <> 0 Then HiRes_Enable()
@@ -5276,6 +5906,7 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     Do
         Sched_ReapDeadTasks()
         If NicPresent <> 0 Then Net_Poll()
+        If UsbPresent <> 0 Then Usb_Poll()
         Dim keyByte As UByte = Kbd_Dequeue()
 
         If TaskMgrOpen <> 0 Then

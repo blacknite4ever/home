@@ -912,6 +912,7 @@ Function Shell_ReadBlockingLine(ByVal outBuf As UByte Ptr, ByVal maxLen As Integ
     outBuf[0] = 0
     Do
         Sched_ReapDeadTasks()
+        If UsbPresent <> 0 Then Usb_Poll()
         Dim k As UByte = Kbd_Dequeue()
         If k = 0 Then
             Cpu_Halt()
@@ -1977,6 +1978,161 @@ Sub Cmd_TcpTest()
     Tcp_Close(sock)
 End Sub
 
+' ============================================================================
+' Serial UART Shell Commands (COM1 / Framed Transfer into ENTRY:)
+' ============================================================================
+Sub Cmd_SerStat()
+    If SerialPresent = 0 Then
+        VCon_PrintLine(0, @"COM1 (0x3F8): NOT DETECTED")
+        Exit Sub
+    End If
+    VCon_Print(0, @"COM1 (0x3F8, IRQ4, 115200 8N1): ONLINE | RX=")
+    VCon_PrintUInt(0, SerRxBytes)
+    VCon_Print(0, @" B | TX=")
+    VCon_PrintUInt(0, SerTxBytes)
+    VCon_PrintLine(0, @" B")
+End Sub
+
+Sub Cmd_SerSend(ByVal argPtr As UByte Ptr)
+    If SerialPresent = 0 Then
+        VCon_PrintLine(0, @"COM1: NOT DETECTED")
+        Exit Sub
+    End If
+    Dim p As UByte Ptr = SkipSpaces(argPtr)
+    If p[0] = 0 Then
+        VCon_PrintLine(0, @"Usage: SERSEND <text>")
+        Exit Sub
+    End If
+    Serial_Print(Cast(ZString Ptr, p))
+    Serial_PutByte(13)
+    Serial_PutByte(10)
+    VCon_PrintLine(0, @"COM1: Sent line.")
+End Sub
+
+' Frame format: "HSER" (4B) + length LE (4B) + payload (N B) + FNV-1a CRC32 LE (4B)
+Sub Cmd_SerRecv(ByVal argPtr As UByte Ptr)
+    If SerialPresent = 0 Then
+        VCon_PrintLine(0, @"COM1: NOT DETECTED")
+        Exit Sub
+    End If
+    Dim p As UByte Ptr = SkipSpaces(argPtr)
+    If p[0] = 0 Then
+        VCon_PrintLine(0, @"Usage: SERRECV <FILENAME>  (writes to ENTRY:<FILENAME>)")
+        Exit Sub
+    End If
+
+    Dim fName(0 To 31) As UByte
+    Dim fIdx As Integer = 0
+    While p[fIdx] <> 0 And p[fIdx] <> 32 And fIdx < 31
+        fName(fIdx) = CharToUpper(p[fIdx])
+        fIdx += 1
+    Wend
+    fName(fIdx) = 0
+
+    VCon_Print(0, @"SERRECV: Waiting for HSER frame on COM1 -> ENTRY:")
+    VCon_Print(0, Cast(ZString Ptr, @fName(0)))
+    VCon_PrintLine(0, @" (10s timeout)...")
+
+    Dim magicMatch As Integer = 0
+    Dim magic(0 To 3) As UByte = { 72, 83, 69, 82 } ' "HSER"
+    While magicMatch < 4
+        Dim b As Integer = Serial_ReadByteTimeout(1000)
+        If b < 0 Then
+            VCon_PrintLine(0, @"SERRECV: Timeout waiting for header.")
+            Exit Sub
+        End If
+        If CUByte(b) = magic(magicMatch) Then
+            magicMatch += 1
+        ElseIf CUByte(b) = magic(0) Then
+            magicMatch = 1
+        Else
+            magicMatch = 0
+        End If
+    Wend
+
+    Dim fileLen As UInteger = 0
+    For i As Integer = 0 To 3
+        Dim b As Integer = Serial_ReadByteTimeout(500)
+        If b < 0 Then
+            VCon_PrintLine(0, @"SERRECV: Timeout reading length.")
+            Exit Sub
+        End If
+        fileLen = fileLen Or (CUInt(b) Shl (i * 8))
+    Next
+
+    Dim fd As Integer = HouseFS_StreamOpen(ROOM_ENTRY, @fName(0), HFS_MODE_WRITE, fileLen, 0)
+    If fd < 0 Then
+        VCon_PrintLine(0, @"SERRECV: Failed to open ENTRY: file for writing.")
+        Exit Sub
+    End If
+
+    Dim crc As UInteger = &h811C9DC5
+    Dim rxDone As UInteger = 0
+    Dim chunkPos As UInteger = 0
+    Dim ioOk As Integer = 1
+
+    While rxDone < fileLen
+        Dim b As Integer = Serial_ReadByteTimeout(500)
+        If b < 0 Then
+            VCon_PrintLine(0, @"SERRECV: Timeout during payload.")
+            ioOk = 0
+            Exit While
+        End If
+        Dim ub As UByte = CUByte(b)
+        FileIoBuf(chunkPos) = ub
+        chunkPos += 1
+        crc = (crc Xor CUInt(ub)) * &h01000193
+        rxDone += 1
+
+        If chunkPos = 512 Or rxDone = fileLen Then
+            If HouseFS_StreamWrite(fd, @FileIoBuf(0), chunkPos) <> CInt(chunkPos) Then
+                VCon_PrintLine(0, @"SERRECV: Disk write error.")
+                ioOk = 0
+                Exit While
+            End If
+            chunkPos = 0
+        End If
+    Wend
+
+    If ioOk = 0 Then
+        HouseFS_StreamClose(fd)
+        HouseFS_DeleteFile(ROOM_ENTRY, @fName(0))
+        Exit Sub
+    End If
+
+    Dim expectedCrc As UInteger = 0
+    For i As Integer = 0 To 3
+        Dim b As Integer = Serial_ReadByteTimeout(500)
+        If b < 0 Then
+            VCon_PrintLine(0, @"SERRECV: Timeout reading checksum.")
+            HouseFS_StreamClose(fd)
+            HouseFS_DeleteFile(ROOM_ENTRY, @fName(0))
+            Exit Sub
+        End If
+        expectedCrc = expectedCrc Or (CUInt(b) Shl (i * 8))
+    Next
+
+    If crc <> expectedCrc Then
+        HouseFS_StreamClose(fd)
+        HouseFS_DeleteFile(ROOM_ENTRY, @fName(0))
+        VCon_PrintLine(0, @"SERRECV: Checksum mismatch! Discarded.")
+        Serial_Print(@"ERR") : Serial_PutByte(13) : Serial_PutByte(10)
+        Exit Sub
+    End If
+
+    If HouseFS_StreamClose(fd) <> 0 Then
+        VCon_PrintLine(0, @"SERRECV: Failed committing file.")
+        Serial_Print(@"ERR") : Serial_PutByte(13) : Serial_PutByte(10)
+        Exit Sub
+    End If
+
+    Serial_Print(@"OK") : Serial_PutByte(13) : Serial_PutByte(10)
+    VCon_Print(0, @"SERRECV: OK! Saved ")
+    VCon_PrintUInt(0, fileLen)
+    VCon_Print(0, @" B to ENTRY:")
+    VCon_PrintLine(0, Cast(ZString Ptr, @fName(0)))
+End Sub
+
 Sub Shell_ExecuteLine(ByVal linePtr As UByte Ptr, ByRef outFocusTask As Integer)
     Dim p As UByte Ptr = SkipSpaces(linePtr)
     If p[0] = 0 Then Exit Sub
@@ -2023,6 +2179,16 @@ Sub Shell_ExecuteLine(ByVal linePtr As UByte Ptr, ByRef outFocusTask As Integer)
         Cmd_Net(SkipSpaces(p + 4))
     ElseIf StrEqualsI(p, @"arp") <> 0 Then
         Cmd_Arp()
+    ElseIf StrEqualsI(p, @"serstat") <> 0 Then
+        Cmd_SerStat()
+    ElseIf StrEqualsI(p, @"usb") <> 0 Then
+        Cmd_Usb(0)
+    ElseIf StrStartsWithI(p, @"usb ") <> 0 Then
+        Cmd_Usb(SkipSpaces(p + 4))
+    ElseIf StrStartsWithI(p, @"sersend ") <> 0 Then
+        Cmd_SerSend(p + 8)
+    ElseIf StrStartsWithI(p, @"serrecv ") <> 0 Then
+        Cmd_SerRecv(p + 8)
     ElseIf StrEqualsI(p, @"tcptest") <> 0 Then
         Cmd_TcpTest()
     ElseIf StrEqualsI(p, @"ping") <> 0 Then

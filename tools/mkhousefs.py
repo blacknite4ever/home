@@ -306,7 +306,10 @@ def main():
         b"PATIO=OFF\n"
         b"MAILBOX=OFF\n"
         b"DRIVER=RTL8139.DRV\n"
-        b"DRIVER=NE2000.DRV\n",
+        b"DRIVER=NE2000.DRV\n"
+        b"DRIVER=SERMOUSE.DRV\n"
+        b"DRIVER=SB16.DRV\n"
+        b"DRIVER=UHCI.DRV\n",
         FLAG_NO_EXEC,
     )
     builders[1].add_file(
