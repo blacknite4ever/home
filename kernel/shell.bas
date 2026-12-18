@@ -495,43 +495,51 @@ Sub Cmd_LookRooms(ByVal showHidden As Integer)
 End Sub
 
 Sub Cmd_LookFile(ByVal roomId As Integer, ByVal fileName As UByte Ptr)
-    Dim nRead As Integer = HouseFS_ReadFile(roomId, fileName, @FileIoBuf(0), HFS_MAX_FILE_BYTES - 1)
-    If nRead < 0 Then
+    Dim fd As Integer = HouseFS_StreamOpen(roomId, fileName, HFS_MODE_READ, 0, 0)
+    If fd < 0 Then
         VCon_PrintLine(0, @"File not found.")
         Exit Sub
     End If
-
+    Dim totalBytes As UInteger = HfsHandles(fd).FileSize
+    Dim nRead As Integer = HouseFS_StreamRead(fd, @FileIoBuf(0), 4096)
     If nRead >= 32 And FileIoBuf(0) = 72 And FileIoBuf(1) = 79 And FileIoBuf(2) = 77 And FileIoBuf(3) = 69 Then
         Dim hdr As HxpHeader Ptr = Cast(HxpHeader Ptr, @FileIoBuf(0))
         VCon_Print(0, @"[.HXP Binary] ")
         VCon_Print(0, Room_GetName(roomId))
         VCon_Print(0, Cast(ZString Ptr, fileName))
         VCon_Print(0, @" | ")
-        VCon_PrintUInt(0, CUInt(nRead))
+        VCon_PrintUInt(0, totalBytes)
         VCon_Print(0, @" B | Entry=+")
         VCon_PrintUInt(0, hdr->EntryOffset)
         VCon_Print(0, @" | Perms=")
         VCon_PrintHex(0, CUInt(hdr->RoomPermissions))
         VCon_NewLine(0)
         VCon_PrintLine(0, @"Use 'RUN <FILE>' to execute.")
+        HouseFS_StreamClose(fd)
         Exit Sub
     End If
 
-    For i As Integer = 0 To nRead - 1
-        Dim ch As UByte = FileIoBuf(i)
-        If ch = 10 Then
-            VCon_NewLine(0)
-        ElseIf ch = 13 Then
-            ' skip CR
-        ElseIf ch = 9 Then
-            VCon_Print(0, @"    ")
-        ElseIf ch >= 32 And ch <= 126 Then
-            VCon_PutChar(0, ch)
-        Else
-            VCon_PutChar(0, 46)
-        End If
-    Next
-    If nRead = 0 Or FileIoBuf(nRead - 1) <> 10 Then
+    Dim lastCh As UByte = 0
+    While nRead > 0
+        For i As Integer = 0 To nRead - 1
+            Dim ch As UByte = FileIoBuf(i)
+            lastCh = ch
+            If ch = 10 Then
+                VCon_NewLine(0)
+            ElseIf ch = 13 Then
+                ' skip CR
+            ElseIf ch = 9 Then
+                VCon_Print(0, @"    ")
+            ElseIf ch >= 32 And ch <= 126 Then
+                VCon_PutChar(0, ch)
+            Else
+                VCon_PutChar(0, 46)
+            End If
+        Next
+        nRead = HouseFS_StreamRead(fd, @FileIoBuf(0), 4096)
+    Wend
+    HouseFS_StreamClose(fd)
+    If totalBytes = 0 Or lastCh <> 10 Then
         VCon_NewLine(0)
     End If
 End Sub
@@ -659,13 +667,26 @@ Sub Cmd_Copy(ByVal argPtr As UByte Ptr)
         Exit Sub
     End If
 
-    Dim nRead As Integer = HouseFS_ReadFile(srcRoom, @srcFile(0), @FileIoBuf(0), HFS_MAX_FILE_BYTES)
-    If nRead < 0 Then
+    Dim sFd As Integer = HouseFS_StreamOpen(srcRoom, @srcFile(0), HFS_MODE_READ, 0, 0)
+    If sFd < 0 Then
         VCon_PrintLine(0, @"Source file not found.")
         Exit Sub
     End If
-
-    If HouseFS_WriteFile(dstRoom, @dstFile(0), @FileIoBuf(0), CUInt(nRead)) = 0 Then
+    Dim dFd As Integer = HouseFS_StreamOpen(dstRoom, @dstFile(0), HFS_MODE_WRITE, HfsHandles(sFd).FileSize, 0)
+    If dFd < 0 Then
+        HouseFS_StreamClose(sFd)
+        VCon_PrintLine(0, @"Copy failed (disk error or Floor full).")
+        Exit Sub
+    End If
+    Dim copyOk As Integer = 1
+    Do
+        Dim n As Integer = HouseFS_StreamRead(sFd, @FileIoBuf(0), 4096)
+        If n < 0 Then copyOk = 0 : Exit Do
+        If n = 0 Then Exit Do
+        If HouseFS_StreamWrite(dFd, @FileIoBuf(0), CUInt(n)) <> n Then copyOk = 0 : Exit Do
+    Loop
+    HouseFS_StreamClose(sFd)
+    If copyOk = 0 Or HouseFS_StreamClose(dFd) <> 0 Then
         VCon_PrintLine(0, @"Copy failed (disk error or Floor full).")
         Exit Sub
     End If
@@ -1886,7 +1907,7 @@ Sub Cmd_Help(ByVal argPtr As UByte Ptr)
         VCon_PrintLine(0, @"Tip: Step inside a Room with 'GO SHELF' to use short filenames!")
         Exit Sub
     ElseIf StrEqualsI(p, @"sys") <> 0 Then
-        VCon_PrintLine(0, @"System: RUN <F.HXP|F.BAS>, MEM, DISK, PCI, NET, ARP, PING, DRIVERS")
+        VCon_PrintLine(0, @"System: RUN <F.HXP|F.BAS>, MEM, DISK, PCI, NET [DHCP|IP|DNS], ARP, PING")
         VCon_PrintLine(0, @"Tasks:  SPAWN <clock|counter>, COLOR <fg> [bg] | RESET (Alt+T: Tasks)")
         VCon_PrintLine(0, @"Keys:   Alt+T (TaskMgr) | Alt+N/Tab (Cycle) | Alt+H (Main) | Up/Dn (Hist)")
         Exit Sub
@@ -2115,19 +2136,35 @@ Sub Shell_ExecuteLine(ByVal linePtr As UByte Ptr, ByRef outFocusTask As Integer)
             ElseIf (Room_GetPolicy(sRoom) And RPOL_READONLY) <> 0 Or (Room_GetPolicy(dRoom) And RPOL_READONLY) <> 0 Then
                 VCon_PrintLine(0, @"Denied: Cannot move from or into a Read-Only Room.")
             Else
-                Dim nRead As Integer = HouseFS_ReadFile(sRoom, @sFile(0), @FileIoBuf(0), HFS_MAX_FILE_BYTES)
-                If nRead < 0 Then
+                Dim sFd As Integer = HouseFS_StreamOpen(sRoom, @sFile(0), HFS_MODE_READ, 0, 0)
+                If sFd < 0 Then
                     VCon_PrintLine(0, @"Source file not found.")
-                ElseIf HouseFS_WriteFile(dRoom, @dFile(0), @FileIoBuf(0), CUInt(nRead)) = 0 Then
-                    VCon_PrintLine(0, @"Failed writing destination file.")
                 Else
-                    HouseFS_DeleteFile(sRoom, @sFile(0))
-                    VCon_Print(0, @"Moved ")
-                    VCon_Print(0, Room_GetName(sRoom))
-                    VCon_Print(0, Cast(ZString Ptr, @sFile(0)))
-                    VCon_Print(0, @" -> ")
-                    VCon_Print(0, Room_GetName(dRoom))
-                    VCon_PrintLine(0, Cast(ZString Ptr, @dFile(0)))
+                    Dim dFd As Integer = HouseFS_StreamOpen(dRoom, @dFile(0), HFS_MODE_WRITE, HfsHandles(sFd).FileSize, 0)
+                    If dFd < 0 Then
+                        HouseFS_StreamClose(sFd)
+                        VCon_PrintLine(0, @"Failed writing destination file.")
+                    Else
+                        Dim mvOk As Integer = 1
+                        Do
+                            Dim n As Integer = HouseFS_StreamRead(sFd, @FileIoBuf(0), 4096)
+                            If n < 0 Then mvOk = 0 : Exit Do
+                            If n = 0 Then Exit Do
+                            If HouseFS_StreamWrite(dFd, @FileIoBuf(0), CUInt(n)) <> n Then mvOk = 0 : Exit Do
+                        Loop
+                        HouseFS_StreamClose(sFd)
+                        If mvOk = 0 Or HouseFS_StreamClose(dFd) <> 0 Then
+                            VCon_PrintLine(0, @"Failed writing destination file.")
+                        Else
+                            HouseFS_DeleteFile(sRoom, @sFile(0))
+                            VCon_Print(0, @"Moved ")
+                            VCon_Print(0, Room_GetName(sRoom))
+                            VCon_Print(0, Cast(ZString Ptr, @sFile(0)))
+                            VCon_Print(0, @" -> ")
+                            VCon_Print(0, Room_GetName(dRoom))
+                            VCon_PrintLine(0, Cast(ZString Ptr, @dFile(0)))
+                        End If
+                    End If
                 End If
             End If
         End If

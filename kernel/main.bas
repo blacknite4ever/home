@@ -211,6 +211,18 @@
 #define SYS_TASK_INFO        31
 #define SYS_FLOOR_INFO       32
 #define SYS_BLIT_TRUECOLOR   33
+#define SYS_FILE_OPEN        34
+#define SYS_FILE_READ        35
+#define SYS_FILE_WRITE       36
+#define SYS_FILE_SEEK        37
+#define SYS_FILE_CLOSE       38
+
+#define HFS_MAX_OPEN_FILES   16
+#define HFS_MODE_READ        1
+#define HFS_MODE_WRITE       2
+#define HFS_SEEK_SET         0
+#define HFS_SEEK_CUR         1
+#define HFS_SEEK_END         2
 #define FLOPPY_RD_PHYS       &h00200000
 #define FLOPPY_RD_VIRT       &hC0200000
 #define FLOPPY_RD_F0_LBA     393
@@ -238,6 +250,7 @@ Declare Function get_boot_kstack_top cdecl Alias "get_boot_kstack_top" () As UIn
 Declare Function get_kernel_end_phys cdecl Alias "get_kernel_end_phys" () As UInteger
 Declare Function get_boot_pt_virt cdecl Alias "get_boot_pt_virt" () As UInteger
 Declare Sub Tcp_ReleaseOwner(ByVal tid As Integer)   ' kernel/net.bas (M8B Pass 4)
+Declare Function Net_ParseIp(ByVal s As UByte Ptr, ByRef outIp As UInteger) As Integer
 
 ' ============================================================================
 ' Packed Hardware, Filesystem, and .HXP Structures
@@ -583,6 +596,15 @@ Dim Shared HouseName(0 To 23) As UByte
 Dim Shared PatioEnabled As UByte
 Dim Shared MailboxEnabled As UByte
 Dim Shared ConsoleHiResCfg As UByte
+Dim Shared BpNetModeDhcp   As UByte
+Dim Shared BpNetHasIp      As UByte
+Dim Shared BpNetHasMask    As UByte
+Dim Shared BpNetHasGw      As UByte
+Dim Shared BpNetHasDns     As UByte
+Dim Shared BpNetIp         As UInteger
+Dim Shared BpNetMask       As UInteger
+Dim Shared BpNetGw         As UInteger
+Dim Shared BpNetDns        As UInteger
 Dim Shared HiResActive As UByte
 Dim Shared HiResShadowMode As UByte
 Dim Shared ConCols As UByte
@@ -607,6 +629,24 @@ Dim Shared KernelDrvApi As DrvKernelApi
 Dim Shared SectorBuf(0 To 511) As UByte
 Dim Shared DirBuf(0 To HFS_MAX_DIR_BYTES - 1) As UByte
 Dim Shared FileIoBuf(0 To HFS_MAX_FILE_BYTES - 1) As UByte
+
+Type HfsFileHandle
+    InUse        As UByte
+    Mode         As UByte
+    RoomId       As UByte
+    FloorIdx     As UByte
+    OwnerTask    As Integer
+    DirSlot      As Integer
+    StartSector  As UInteger
+    AllocSectors As UInteger
+    FileSize     As UInteger
+    Pos          As UInteger
+    OldStart     As UInteger
+    OldCount     As UInteger
+    NameBuf(0 To 31) As UByte
+End Type
+
+Dim Shared HfsHandles(0 To HFS_MAX_OPEN_FILES - 1) As HfsFileHandle
 
 ' ============================================================================
 ' Scancode Set 1 Lookup Tables (.data)
@@ -2333,6 +2373,327 @@ Function HouseFS_ListRoom(ByVal roomId As Integer, ByVal targetIdx As UInteger, 
 End Function
 
 ' ============================================================================
+' HouseFS Streaming I/O Engine (Milestone 12: Uncapped Sector-Level Streams)
+' ============================================================================
+Sub HouseFS_StreamInit()
+    For i As Integer = 0 To HFS_MAX_OPEN_FILES - 1
+        HfsHandles(i).InUse = 0
+        HfsHandles(i).OwnerTask = -1
+    Next
+End Sub
+
+Function HouseFS_IsOwner(ByVal h As Integer, ByVal tid As Integer) As Integer
+    If h < 0 Or h >= HFS_MAX_OPEN_FILES Then Return 0
+    If HfsHandles(h).InUse = 0 Then Return 0
+    If HfsHandles(h).OwnerTask = tid Then Return 1
+    Return 0
+End Function
+
+Function HouseFS_StreamGrow(ByVal h As Integer, ByVal neededSecs As UInteger) As Integer
+    If neededSecs <= HfsHandles(h).AllocSectors Then Return 1
+    Dim floorIdx As Integer = CInt(HfsHandles(h).FloorIdx)
+    If Floors(floorIdx).FsVersion < 2 Then Return 0
+
+    Dim newSecs As UInteger = neededSecs + 32
+    Dim newStart As UInteger = HouseFS_BitmapAlloc(floorIdx, newSecs)
+    If newStart = 0 Then
+        newSecs = neededSecs
+        newStart = HouseFS_BitmapAlloc(floorIdx, newSecs)
+        If newStart = 0 Then Return 0
+    End If
+
+    Dim oldStart As UInteger = HfsHandles(h).StartSector
+    Dim oldAlloc As UInteger = HfsHandles(h).AllocSectors
+    Dim copySecs As UInteger = (HfsHandles(h).FileSize + 511) \ 512
+    If copySecs > oldAlloc Then copySecs = oldAlloc
+    Dim baseLba As UInteger = Floors(floorIdx).StartLba
+
+    For s As UInteger = 0 To copySecs - 1
+        If Ata_ReadSectors(baseLba + oldStart + s, 1, @SectorBuf(0)) = 0 Then
+            HouseFS_BitmapFree(floorIdx, newStart, newSecs)
+            Return 0
+        End If
+        If Ata_WriteSectors(baseLba + newStart + s, 1, @SectorBuf(0)) = 0 Then
+            HouseFS_BitmapFree(floorIdx, newStart, newSecs)
+            Return 0
+        End If
+    Next
+
+    If oldAlloc > 0 Then
+        HouseFS_BitmapFree(floorIdx, oldStart, oldAlloc)
+    End If
+    HfsHandles(h).StartSector  = newStart
+    HfsHandles(h).AllocSectors = newSecs
+    Return 1
+End Function
+
+Function HouseFS_StreamOpen(ByVal roomId As Integer, ByVal fileName As UByte Ptr, ByVal mode As UByte, ByVal preallocBytes As UInteger, ByVal ownerTid As Integer) As Integer
+    If fileName = 0 OrElse fileName[0] = 0 Then Return -1
+    If mode <> HFS_MODE_READ And mode <> HFS_MODE_WRITE Then Return -1
+
+    Dim floorIdx As Integer = Room_GetFloor(roomId)
+    If floorIdx < 0 Or Floors(floorIdx).Mounted = 0 Then Return -1
+    If mode = HFS_MODE_WRITE And (Room_GetPolicy(roomId) And RPOL_READONLY) <> 0 Then Return -1
+    If mode = HFS_MODE_WRITE And FloppyFloor0 <> 0 And (floorIdx = 0 Or floorIdx = 1) Then Return -1
+
+    Dim slot As Integer = -1
+    For i As Integer = 0 To HFS_MAX_OPEN_FILES - 1
+        If HfsHandles(i).InUse = 0 Then
+            slot = i
+            Exit For
+        End If
+    Next
+    If slot < 0 Then Return -1
+
+    If HouseFS_LoadFloorDir(floorIdx) = 0 Then Return -1
+    Dim maxEnt As Integer = CInt(Floors(floorIdx).DirSectorCount) * 8
+    Dim entries As HouseFsEntry Ptr = Cast(HouseFsEntry Ptr, @DirBuf(0))
+
+    Dim foundIdx As Integer = -1
+    Dim freeDirIdx As Integer = -1
+    For i As Integer = 0 To maxEnt - 1
+        If (entries[i].Flags And HFS_FLAG_IN_USE) <> 0 And entries[i].RoomId = CUByte(roomId) Then
+            If StrEqualsUB(@entries[i].NameBuf(0), fileName) <> 0 Then
+                foundIdx = i
+                Exit For
+            End If
+        ElseIf (entries[i].Flags And HFS_FLAG_IN_USE) = 0 And freeDirIdx < 0 Then
+            freeDirIdx = i
+        End If
+    Next
+
+    If mode = HFS_MODE_READ Then
+        If foundIdx < 0 Then Return -1
+        HfsHandles(slot).InUse        = 1
+        HfsHandles(slot).Mode         = HFS_MODE_READ
+        HfsHandles(slot).RoomId       = CUByte(roomId)
+        HfsHandles(slot).FloorIdx     = CUByte(floorIdx)
+        HfsHandles(slot).OwnerTask    = ownerTid
+        HfsHandles(slot).DirSlot      = foundIdx
+        HfsHandles(slot).StartSector  = entries[foundIdx].StartSector
+        HfsHandles(slot).AllocSectors = entries[foundIdx].SectorCount
+        HfsHandles(slot).FileSize     = entries[foundIdx].ByteSize
+        HfsHandles(slot).Pos          = 0
+        HfsHandles(slot).OldStart     = 0
+        HfsHandles(slot).OldCount     = 0
+        CopyName32Upper(@HfsHandles(slot).NameBuf(0), fileName)
+        Return slot
+    End If
+
+    ' HFS_MODE_WRITE: allocate initial extent for atomic write-and-swap on close
+    Dim targetDir As Integer = foundIdx
+    Dim oldStart As UInteger = 0
+    Dim oldCount As UInteger = 0
+    If foundIdx >= 0 Then
+        oldStart = entries[foundIdx].StartSector
+        oldCount = entries[foundIdx].SectorCount
+    Else
+        targetDir = freeDirIdx
+    End If
+    If targetDir < 0 Then Return -1
+
+    Dim initSecs As UInteger = 16
+    If preallocBytes > 0 Then
+        initSecs = (preallocBytes + 511) \ 512
+        If initSecs = 0 Then initSecs = 1
+    End If
+
+    Dim startSec As UInteger = 0
+    If Floors(floorIdx).FsVersion >= 2 Then
+        startSec = HouseFS_BitmapAlloc(floorIdx, initSecs)
+        If startSec = 0 And initSecs > 1 Then
+            initSecs = 1
+            startSec = HouseFS_BitmapAlloc(floorIdx, 1)
+        End If
+        If startSec = 0 Then Return -1
+    Else
+        If Floors(floorIdx).NextFreeSector + initSecs > Floors(floorIdx).TotalSectors Then Return -1
+        startSec = Floors(floorIdx).NextFreeSector
+        Floors(floorIdx).NextFreeSector += initSecs
+        If HouseFS_SaveSuperblock(floorIdx) = 0 Then Return -1
+    End If
+
+    HfsHandles(slot).InUse        = 1
+    HfsHandles(slot).Mode         = HFS_MODE_WRITE
+    HfsHandles(slot).RoomId       = CUByte(roomId)
+    HfsHandles(slot).FloorIdx     = CUByte(floorIdx)
+    HfsHandles(slot).OwnerTask    = ownerTid
+    HfsHandles(slot).DirSlot      = targetDir
+    HfsHandles(slot).StartSector  = startSec
+    HfsHandles(slot).AllocSectors = initSecs
+    HfsHandles(slot).FileSize     = 0
+    HfsHandles(slot).Pos          = 0
+    HfsHandles(slot).OldStart     = oldStart
+    HfsHandles(slot).OldCount     = oldCount
+    CopyName32Upper(@HfsHandles(slot).NameBuf(0), fileName)
+    Return slot
+End Function
+
+Function HouseFS_StreamRead(ByVal h As Integer, ByVal dstBuf As UByte Ptr, ByVal maxBytes As UInteger) As Integer
+    If h < 0 Or h >= HFS_MAX_OPEN_FILES Or HfsHandles(h).InUse = 0 Then Return -1
+    If HfsHandles(h).Mode <> HFS_MODE_READ Then Return -1
+    If maxBytes = 0 Then Return 0
+    If HfsHandles(h).Pos >= HfsHandles(h).FileSize Then Return 0
+
+    Dim avail As UInteger = HfsHandles(h).FileSize - HfsHandles(h).Pos
+    Dim toRead As UInteger = maxBytes
+    If toRead > avail Then toRead = avail
+
+    Dim floorIdx As Integer = CInt(HfsHandles(h).FloorIdx)
+    Dim done As UInteger = 0
+    While done < toRead
+        Dim curPos As UInteger = HfsHandles(h).Pos
+        Dim secOff As UInteger = curPos \ 512
+        Dim inSec  As UInteger = curPos Mod 512
+        Dim chunk  As UInteger = 512 - inSec
+        If chunk > (toRead - done) Then chunk = toRead - done
+
+        If HouseFS_ReadFloorSec(floorIdx, HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then
+            If done > 0 Then Return CInt(done)
+            Return -1
+        End If
+        MemCopyBytes(dstBuf + done, @SectorBuf(inSec), chunk)
+        HfsHandles(h).Pos += chunk
+        done += chunk
+    Wend
+    Return CInt(done)
+End Function
+
+Function HouseFS_StreamWrite(ByVal h As Integer, ByVal srcBuf As UByte Ptr, ByVal byteCount As UInteger) As Integer
+    If h < 0 Or h >= HFS_MAX_OPEN_FILES Or HfsHandles(h).InUse = 0 Then Return -1
+    If HfsHandles(h).Mode <> HFS_MODE_WRITE Then Return -1
+    If byteCount = 0 Then Return 0
+
+    Dim endPos As UInteger = HfsHandles(h).Pos + byteCount
+    If endPos < HfsHandles(h).Pos Then Return -1
+    Dim neededSecs As UInteger = (endPos + 511) \ 512
+    If neededSecs = 0 Then neededSecs = 1
+
+    If neededSecs > HfsHandles(h).AllocSectors Then
+        If HouseFS_StreamGrow(h, neededSecs) = 0 Then Return -1
+    End If
+
+    Dim floorIdx As Integer = CInt(HfsHandles(h).FloorIdx)
+    Dim baseLba As UInteger = Floors(floorIdx).StartLba
+    Dim done As UInteger = 0
+
+    While done < byteCount
+        Dim curPos As UInteger = HfsHandles(h).Pos
+        Dim secOff As UInteger = curPos \ 512
+        Dim inSec  As UInteger = curPos Mod 512
+        Dim chunk  As UInteger = 512 - inSec
+        If chunk > (byteCount - done) Then chunk = byteCount - done
+
+        If inSec <> 0 Or chunk < 512 Then
+            If (secOff * 512) < HfsHandles(h).FileSize Then
+                If Ata_ReadSectors(baseLba + HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
+            Else
+                MemZero32(Cast(UInteger Ptr, @SectorBuf(0)), 128)
+            End If
+        End If
+
+        MemCopyBytes(@SectorBuf(inSec), srcBuf + done, chunk)
+        If Ata_WriteSectors(baseLba + HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
+
+        HfsHandles(h).Pos += chunk
+        If HfsHandles(h).Pos > HfsHandles(h).FileSize Then
+            HfsHandles(h).FileSize = HfsHandles(h).Pos
+        End If
+        done += chunk
+    Wend
+    Return CInt(done)
+End Function
+
+Function HouseFS_StreamSeek(ByVal h As Integer, ByVal offset As Integer, ByVal whence As UInteger) As Integer
+    If h < 0 Or h >= HFS_MAX_OPEN_FILES Or HfsHandles(h).InUse = 0 Then Return -1
+    Dim basePos As Integer = 0
+    If whence = HFS_SEEK_SET Then
+        basePos = 0
+    ElseIf whence = HFS_SEEK_CUR Then
+        basePos = CInt(HfsHandles(h).Pos)
+    ElseIf whence = HFS_SEEK_END Then
+        basePos = CInt(HfsHandles(h).FileSize)
+    Else
+        Return -1
+    End If
+
+    Dim newPos As Integer = basePos + offset
+    If newPos < 0 Or CUInt(newPos) > HfsHandles(h).FileSize Then Return -1
+    HfsHandles(h).Pos = CUInt(newPos)
+    Return newPos
+End Function
+
+Function HouseFS_StreamClose(ByVal h As Integer) As Integer
+    If h < 0 Or h >= HFS_MAX_OPEN_FILES Or HfsHandles(h).InUse = 0 Then Return -1
+
+    Dim res As Integer = 0
+    If HfsHandles(h).Mode = HFS_MODE_WRITE Then
+        Dim floorIdx As Integer = CInt(HfsHandles(h).FloorIdx)
+        Dim roomId   As Integer = CInt(HfsHandles(h).RoomId)
+        Dim usedSecs As UInteger = (HfsHandles(h).FileSize + 511) \ 512
+        If usedSecs = 0 Then usedSecs = 1
+
+        ' Trim excess preallocated trailing sectors
+        If Floors(floorIdx).FsVersion >= 2 And HfsHandles(h).AllocSectors > usedSecs Then
+            HouseFS_BitmapFree(floorIdx, HfsHandles(h).StartSector + usedSecs, HfsHandles(h).AllocSectors - usedSecs)
+        End If
+
+        If HouseFS_LoadFloorDir(floorIdx) <> 0 Then
+            Dim entries As HouseFsEntry Ptr = Cast(HouseFsEntry Ptr, @DirBuf(0))
+            Dim slot As Integer = HfsHandles(h).DirSlot
+            Dim fileFlags As UByte = HFS_FLAG_IN_USE
+            Dim pol As UByte = Room_GetPolicy(roomId)
+            If (pol And RPOL_NO_EXEC) <> 0 Then fileFlags = fileFlags Or HFS_FLAG_NO_EXEC
+            If (pol And RPOL_HIDDEN)  <> 0 Then fileFlags = fileFlags Or HFS_FLAG_HIDDEN
+
+            entries[slot].Flags       = fileFlags
+            entries[slot].RoomId      = CUByte(roomId)
+            entries[slot].Reserved    = 0
+            entries[slot].StartSector = HfsHandles(h).StartSector
+            entries[slot].SectorCount = usedSecs
+            entries[slot].ByteSize    = HfsHandles(h).FileSize
+            MemCopyBytes(@entries[slot].NameBuf(0), @HfsHandles(h).NameBuf(0), 32)
+
+            If HouseFS_SaveFloorDir(floorIdx) <> 0 Then
+                If Floors(floorIdx).FsVersion >= 2 And HfsHandles(h).OldCount > 0 Then
+                    HouseFS_BitmapFree(floorIdx, HfsHandles(h).OldStart, HfsHandles(h).OldCount)
+                End If
+                res = 0
+            Else
+                If Floors(floorIdx).FsVersion >= 2 Then
+                    HouseFS_BitmapFree(floorIdx, HfsHandles(h).StartSector, usedSecs)
+                End If
+                res = -1
+            End If
+        Else
+            If Floors(floorIdx).FsVersion >= 2 Then
+                HouseFS_BitmapFree(floorIdx, HfsHandles(h).StartSector, usedSecs)
+            End If
+            res = -1
+        End If
+    End If
+
+    HfsHandles(h).InUse = 0
+    HfsHandles(h).OwnerTask = -1
+    Return res
+End Function
+
+Sub HouseFS_ReleaseOwner(ByVal tid As Integer)
+    For i As Integer = 0 To HFS_MAX_OPEN_FILES - 1
+        If HfsHandles(i).InUse <> 0 And HfsHandles(i).OwnerTask = tid Then
+            If HfsHandles(i).Mode = HFS_MODE_WRITE Then
+                Dim floorIdx As Integer = CInt(HfsHandles(i).FloorIdx)
+                If Floors(floorIdx).FsVersion >= 2 And HfsHandles(i).AllocSectors > 0 Then
+                    HouseFS_BitmapFree(floorIdx, HfsHandles(i).StartSector, HfsHandles(i).AllocSectors)
+                End If
+            End If
+            HfsHandles(i).InUse = 0
+            HfsHandles(i).OwnerTask = -1
+        End If
+    Next
+End Sub
+
+' ============================================================================
 ' DRAWER:BLUEPRNT.TXT Driver Manifest & Ring 0 .DRV ABI Validator
 ' ============================================================================
 ' ============================================================================
@@ -2526,6 +2887,11 @@ Function Blueprint_Load() As Integer
     PatioEnabled    = 0
     MailboxEnabled  = 0
     ConsoleHiResCfg = 0
+    BpNetModeDhcp   = 0
+    BpNetHasIp      = 0
+    BpNetHasMask    = 0
+    BpNetHasGw      = 0
+    BpNetHasDns     = 0
     DrvCount       = 0
 
     Dim nRead As Integer = HouseFS_ReadFile(ROOM_DRAWER, Cast(UByte Ptr, @"BLUEPRNT.TXT"), @FileIoBuf(0), HFS_MAX_FILE_BYTES - 1)
@@ -2570,6 +2936,16 @@ Function Blueprint_Load() As Integer
                     If StrEqualsI(p + 8, @"ON") <> 0 Then MailboxEnabled = 1 Else MailboxEnabled = 0
                 ElseIf StrStartsWithI(p, @"CONSOLE=") <> 0 Then
                     If StrEqualsI(p + 8, @"HIRES") <> 0 Then ConsoleHiResCfg = 1 Else ConsoleHiResCfg = 0
+                ElseIf StrStartsWithI(p, @"NET_MODE=") <> 0 Then
+                    If StrEqualsI(p + 9, @"DHCP") <> 0 Then BpNetModeDhcp = 1 Else BpNetModeDhcp = 0
+                ElseIf StrStartsWithI(p, @"NET_IP=") <> 0 Then
+                    If Net_ParseIp(p + 7, BpNetIp) <> 0 Then BpNetHasIp = 1
+                ElseIf StrStartsWithI(p, @"NET_MASK=") <> 0 Then
+                    If Net_ParseIp(p + 9, BpNetMask) <> 0 Then BpNetHasMask = 1
+                ElseIf StrStartsWithI(p, @"NET_GW=") <> 0 Then
+                    If Net_ParseIp(p + 7, BpNetGw) <> 0 Then BpNetHasGw = 1
+                ElseIf StrStartsWithI(p, @"NET_DNS=") <> 0 Then
+                    If Net_ParseIp(p + 8, BpNetDns) <> 0 Then BpNetHasDns = 1
                 ElseIf StrStartsWithI(p, @"DRIVER=") <> 0 Then
                     If DrvCount < DRV_MAX_MANIFEST And p[7] <> 0 Then
                         CopyName32Upper(@DrvList(DrvCount).NameBuf(0), p + 7)
@@ -2679,6 +3055,7 @@ Sub Sched_ReapDeadTasks()
     For i As Integer = 1 To MAX_TASKS - 1
         If Tasks(i).State = TASK_DEAD And i <> CurrentTask Then
             Tcp_ReleaseOwner(i)
+            HouseFS_ReleaseOwner(i)
             If Tasks(i).IsUser <> 0 And Tasks(i).PdPhys <> 0 And Tasks(i).PdPhys <> KernelPdPhys Then
                 Vmm_DestroyUserPd(Tasks(i).PdPhys)
             End If
@@ -2795,30 +3172,41 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         Return -1
     End If
 
-    ' 2. Read .HXP binary from HouseFS into scratch buffer
-    Dim fileBytes As Integer = HouseFS_ReadFile(roomId, fileName, @FileIoBuf(0), HFS_MAX_FILE_BYTES)
-    If fileBytes < 32 Then
-        errCode = 3 ' File not found or truncated
+    ' 2. Open .HXP binary stream (no 16 KB cap) and read 32-byte header
+    Dim hxpFd As Integer = HouseFS_StreamOpen(roomId, fileName, HFS_MODE_READ, 0, 0)
+    If hxpFd < 0 Then
+        errCode = 3 ' File not found
+        Return -1
+    End If
+    Dim fileBytes As UInteger = HfsHandles(hxpFd).FileSize
+    Dim hdrVal As HxpHeader
+    If fileBytes < 32 Or HouseFS_StreamRead(hxpFd, Cast(UByte Ptr, @hdrVal), 32) <> 32 Then
+        HouseFS_StreamClose(hxpFd)
+        errCode = 3 ' Truncated header
         Return -1
     End If
 
     ' 3. Validate 32-byte .HXP Header ("HOME")
-    Dim hdr As HxpHeader Ptr = Cast(HxpHeader Ptr, @FileIoBuf(0))
+    Dim hdr As HxpHeader Ptr = @hdrVal
     If hdr->Magic(0) <> 72 Or hdr->Magic(1) <> 79 Or hdr->Magic(2) <> 77 Or hdr->Magic(3) <> 69 Then
+        HouseFS_StreamClose(hxpFd)
         errCode = 4 ' Invalid .HXP magic
         Return -1
     End If
     If hdr->Version <> 1 Then
+        HouseFS_StreamClose(hxpFd)
         errCode = 5 ' Unsupported .HXP version
         Return -1
     End If
 
     Dim payloadBytes As UInteger = hdr->CodeSize + hdr->DataSize
-    If (32 + payloadBytes) > CUInt(fileBytes) Or payloadBytes = 0 Then
+    If (32 + payloadBytes) > fileBytes Or payloadBytes = 0 Then
+        HouseFS_StreamClose(hxpFd)
         errCode = 6 ' Corrupt section sizes
         Return -1
     End If
     If hdr->EntryOffset >= hdr->CodeSize Then
+        HouseFS_StreamClose(hxpFd)
         errCode = 6
         Return -1
     End If
@@ -2833,6 +3221,7 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         End If
     Next
     If slot < 0 Then
+        HouseFS_StreamClose(hxpFd)
         Cpu_EnableInterrupts()
         errCode = 7 ' Max tasks reached
         Return -1
@@ -2847,6 +3236,7 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         If stackPhys <> 0 Then Pmm_FreeFrame(stackPhys)
         If uStkPhys  <> 0 Then Pmm_FreeFrame(uStkPhys)
         If userPd    <> 0 Then Vmm_DestroyUserPd(userPd)
+        HouseFS_StreamClose(hxpFd)
         Cpu_EnableInterrupts()
         errCode = 8 ' Out of RAM
         Return -1
@@ -2859,12 +3249,13 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         Pmm_FreeFrame(stackPhys)
         Pmm_FreeFrame(uStkPhys)
         Vmm_DestroyUserPd(userPd)
+        HouseFS_StreamClose(hxpFd)
         Cpu_EnableInterrupts()
         errCode = 8
         Return -1
     End If
 
-    ' Map & Copy Code + Data + zeroed BSS starting at 0x00400000
+    ' Map & Stream Code + Data + zeroed BSS directly into 4 KB user pages
     Dim totalImgBytes As UInteger = payloadBytes + hdr->BssSize
     Dim pageCount As UInteger = (totalImgBytes + PAGE_SIZE - 1) \ PAGE_SIZE
     If pageCount = 0 Then pageCount = 1
@@ -2874,6 +3265,7 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         If framePhys = 0 Then
             Pmm_FreeFrame(stackPhys)
             Vmm_DestroyUserPd(userPd)
+            HouseFS_StreamClose(hxpFd)
             Cpu_EnableInterrupts()
             errCode = 8
             Return -1
@@ -2883,6 +3275,7 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
             Pmm_FreeFrame(framePhys)
             Pmm_FreeFrame(stackPhys)
             Vmm_DestroyUserPd(userPd)
+            HouseFS_StreamClose(hxpFd)
             Cpu_EnableInterrupts()
             errCode = 8
             Return -1
@@ -2892,9 +3285,18 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         If srcOff < payloadBytes Then
             Dim chunk As UInteger = payloadBytes - srcOff
             If chunk > PAGE_SIZE Then chunk = PAGE_SIZE
-            Pmm_CopyToPhysFrame(framePhys, @FileIoBuf(32 + srcOff), chunk)
+            If HouseFS_StreamRead(hxpFd, @FileIoBuf(0), chunk) <> CInt(chunk) Then
+                Pmm_FreeFrame(stackPhys)
+                Vmm_DestroyUserPd(userPd)
+                HouseFS_StreamClose(hxpFd)
+                Cpu_EnableInterrupts()
+                errCode = 3
+                Return -1
+            End If
+            Pmm_CopyToPhysFrame(framePhys, @FileIoBuf(0), chunk)
         End If
     Next
+    HouseFS_StreamClose(hxpFd)
 
     ' 5. Build Ring 3 iret frame at top of task's 4 KB kernel stack
     Dim kstackTop As UInteger = KERNEL_VIRT_BASE + stackPhys + PAGE_SIZE
@@ -2978,6 +3380,8 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
         Return 1
     End If
 
+    HouseFS_ReleaseOwner(taskId)
+    Tcp_ReleaseOwner(taskId)
     If Tasks(taskId).IsUser <> 0 And Tasks(taskId).PdPhys <> 0 And Tasks(taskId).PdPhys <> KernelPdPhys Then
         Vmm_DestroyUserPd(Tasks(taskId).PdPhys)
     End If
@@ -3992,6 +4396,86 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
                 End If
             End If
         End If
+    ElseIf sysNum = SYS_FILE_OPEN Then
+        Dim kPath(0 To SYS_MAX_PATH_LEN - 1) As UByte
+        Dim fMode As UByte = CUByte(frame->ecx And &hFF)
+        Dim preBytes As UInteger = frame->edx
+        frame->eax = &hFFFFFFFF
+        If CopyUserString(@kPath(0), frame->ebx, SYS_MAX_PATH_LEN, pdPhys) >= 0 Then
+            Dim rId As Integer = -1
+            Dim fName(0 To 31) As UByte
+            If HouseFS_ParsePath(@kPath(0), rId, @fName(0)) <> 0 And fName(0) <> 0 Then
+                Dim permMask As UInteger = CUInt(1) Shl CUInt(rId)
+                If (Tasks(tid).RoomPermissions And permMask) <> 0 Then
+                    Dim fd As Integer = HouseFS_StreamOpen(rId, @fName(0), fMode, preBytes, tid)
+                    If fd >= 0 Then frame->eax = CUInt(fd)
+                End If
+            End If
+        End If
+    ElseIf sysNum = SYS_FILE_READ Then
+        Dim fd As Integer = CInt(frame->ebx)
+        Dim dstPtr As UInteger = frame->ecx
+        Dim reqLen As UInteger = frame->edx
+        frame->eax = &hFFFFFFFF
+        If HouseFS_IsOwner(fd, tid) <> 0 And ValidateUserRange(pdPhys, dstPtr, reqLen, 1) <> 0 Then
+            Dim totalRead As UInteger = 0
+            Dim hadErr As Integer = 0
+            While totalRead < reqLen
+                Dim chunk As UInteger = reqLen - totalRead
+                If chunk > 4096 Then chunk = 4096
+                Dim n As Integer = HouseFS_StreamRead(fd, @FileIoBuf(0), chunk)
+                If n < 0 Then
+                    hadErr = 1
+                    Exit While
+                ElseIf n = 0 Then
+                    Exit While
+                End If
+                If CopyToUser(dstPtr + totalRead, @FileIoBuf(0), CUInt(n), pdPhys) = 0 Then
+                    hadErr = 1
+                    Exit While
+                End If
+                totalRead += CUInt(n)
+                If CUInt(n) < chunk Then Exit While
+            Wend
+            If hadErr = 0 Or totalRead > 0 Then frame->eax = totalRead
+        End If
+    ElseIf sysNum = SYS_FILE_WRITE Then
+        Dim fd As Integer = CInt(frame->ebx)
+        Dim srcPtr As UInteger = frame->ecx
+        Dim reqLen As UInteger = frame->edx
+        frame->eax = &hFFFFFFFF
+        If HouseFS_IsOwner(fd, tid) <> 0 And ValidateUserRange(pdPhys, srcPtr, reqLen, 0) <> 0 Then
+            Dim totalW As UInteger = 0
+            Dim hadErr As Integer = 0
+            While totalW < reqLen
+                Dim chunk As UInteger = reqLen - totalW
+                If chunk > 4096 Then chunk = 4096
+                If CopyFromUser(@FileIoBuf(0), srcPtr + totalW, chunk, pdPhys) = 0 Then
+                    hadErr = 1
+                    Exit While
+                End If
+                Dim n As Integer = HouseFS_StreamWrite(fd, @FileIoBuf(0), chunk)
+                If n <> CInt(chunk) Then
+                    hadErr = 1
+                    Exit While
+                End If
+                totalW += CUInt(n)
+            Wend
+            If hadErr = 0 Then frame->eax = totalW
+        End If
+    ElseIf sysNum = SYS_FILE_SEEK Then
+        Dim fd As Integer = CInt(frame->ebx)
+        frame->eax = &hFFFFFFFF
+        If HouseFS_IsOwner(fd, tid) <> 0 Then
+            Dim newPos As Integer = HouseFS_StreamSeek(fd, CInt(frame->ecx), frame->edx)
+            If newPos >= 0 Then frame->eax = CUInt(newPos)
+        End If
+    ElseIf sysNum = SYS_FILE_CLOSE Then
+        Dim fd As Integer = CInt(frame->ebx)
+        frame->eax = &hFFFFFFFF
+        If HouseFS_IsOwner(fd, tid) <> 0 Then
+            If HouseFS_StreamClose(fd) = 0 Then frame->eax = 0
+        End If
     Else
         frame->eax = &hFFFFFFFF
     End If
@@ -4214,9 +4698,163 @@ Sub Cmd_Pci()
     Next
 End Sub
 
+Sub Bp_AppendStr(ByVal dst As UByte Ptr, ByRef posIdx As Integer, ByVal maxLen As Integer, ByVal s As ZString Ptr)
+    Dim sp As UByte Ptr = Cast(UByte Ptr, s)
+    Dim i As Integer = 0
+    While sp[i] <> 0 And posIdx < maxLen
+        dst[posIdx] = sp[i]
+        posIdx += 1
+        i += 1
+    Wend
+End Sub
+
+Function Blueprint_SaveNetConfig() As Integer
+    Dim oldLen As Integer = HouseFS_ReadFile(ROOM_DRAWER, Cast(UByte Ptr, @"BLUEPRNT.TXT"), @FileIoBuf(0), 4095)
+    If oldLen < 0 Then oldLen = 0
+
+    Dim outBuf(0 To 4095) As UByte
+    Dim outPos As Integer = 0
+    Dim lineStart As Integer = 0
+
+    If oldLen > 0 Then
+        For posIdx As Integer = 0 To oldLen
+            If posIdx = oldLen Or FileIoBuf(posIdx) = 10 Then
+                Dim lLen As Integer = posIdx - lineStart
+                If lLen > 0 Then
+                    Dim lineTmp(0 To 95) As UByte
+                    Dim cLen As Integer = lLen
+                    If cLen > 95 Then cLen = 95
+                    For k As Integer = 0 To cLen - 1 : lineTmp(k) = FileIoBuf(lineStart + k) : Next
+                    lineTmp(cLen) = 0
+                    Dim sIdx As Integer = 0
+                    While lineTmp(sIdx) = 32 Or lineTmp(sIdx) = 9 : sIdx += 1 : Wend
+                    Dim lp As UByte Ptr = @lineTmp(sIdx)
+                    If StrStartsWithI(lp, @"NET_MODE=") = 0 And _
+                       StrStartsWithI(lp, @"NET_IP=") = 0 And _
+                       StrStartsWithI(lp, @"NET_MASK=") = 0 And _
+                       StrStartsWithI(lp, @"NET_GW=") = 0 And _
+                       StrStartsWithI(lp, @"NET_DNS=") = 0 Then
+                        For k As Integer = 0 To lLen - 1
+                            If outPos < 3800 Then
+                                outBuf(outPos) = FileIoBuf(lineStart + k)
+                                outPos += 1
+                            End If
+                        Next
+                        If outPos < 3800 Then outBuf(outPos) = 10 : outPos += 1
+                    End If
+                End If
+                lineStart = posIdx + 1
+            End If
+        Next
+    End If
+
+    Dim ipStr(0 To 19) As UByte
+    If NetModeDhcp <> 0 Then
+        Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_MODE=DHCP")
+        outBuf(outPos) = 10 : outPos += 1
+    Else
+        Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_MODE=STATIC")
+        outBuf(outPos) = 10 : outPos += 1
+    End If
+
+    Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_IP=")
+    Net_FormatIp(NetIp, @ipStr(0))
+    Bp_AppendStr(@outBuf(0), outPos, 4090, Cast(ZString Ptr, @ipStr(0)))
+    outBuf(outPos) = 10 : outPos += 1
+
+    Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_MASK=")
+    Net_FormatIp(NetMask, @ipStr(0))
+    Bp_AppendStr(@outBuf(0), outPos, 4090, Cast(ZString Ptr, @ipStr(0)))
+    outBuf(outPos) = 10 : outPos += 1
+
+    Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_GW=")
+    Net_FormatIp(NetGateway, @ipStr(0))
+    Bp_AppendStr(@outBuf(0), outPos, 4090, Cast(ZString Ptr, @ipStr(0)))
+    outBuf(outPos) = 10 : outPos += 1
+
+    Bp_AppendStr(@outBuf(0), outPos, 4090, @"NET_DNS=")
+    Net_FormatIp(NetDns, @ipStr(0))
+    Bp_AppendStr(@outBuf(0), outPos, 4090, Cast(ZString Ptr, @ipStr(0)))
+    outBuf(outPos) = 10 : outPos += 1
+
+    Return HouseFS_WriteFile(ROOM_DRAWER, Cast(UByte Ptr, @"BLUEPRNT.TXT"), @outBuf(0), CUInt(outPos))
+End Function
+
 Sub Cmd_Net(ByVal argPtr As UByte Ptr)
     If NicPresent = 0 Then
         VCon_PrintLine(0, @"NIC: None active. Check 'PCI' and 'DRIVERS' (DRAWER:BLUEPRNT.TXT).")
+        Exit Sub
+    End If
+
+    If argPtr <> 0 AndAlso StrEqualsI(argPtr, @"dhcp") <> 0 Then
+        VCon_PrintLine(0, @"DHCP: Requesting IPv4 lease (Esc/Ctrl+C to abort)...")
+        If Dhcp_Request() <> 0 Then
+            Blueprint_SaveNetConfig()
+            VCon_Print(0, @"DHCP OK: IP=")
+            Net_PrintIp(0, NetIp)
+            VCon_Print(0, @" MASK=")
+            Net_PrintIp(0, NetMask)
+            VCon_Print(0, @" GW=")
+            Net_PrintIp(0, NetGateway)
+            VCon_Print(0, @" DNS=")
+            Net_PrintIp(0, NetDns)
+            VCon_PrintLine(0, @" (saved)")
+        Else
+            VCon_PrintLine(0, @"DHCP: Timed out (keeping current IPv4 config).")
+        End If
+        Exit Sub
+    End If
+
+    If argPtr <> 0 AndAlso StrStartsWithI(argPtr, @"dns ") <> 0 Then
+        Dim dp As UByte Ptr = argPtr + 4
+        While dp[0] = 32 Or dp[0] = 9 : dp += 1 : Wend
+        Dim newDns As UInteger = 0
+        If Net_ParseIp(dp, newDns) = 0 Then
+            VCon_PrintLine(0, @"Usage: NET DNS <a.b.c.d>  (e.g. NET DNS 1.1.1.1)")
+            Exit Sub
+        End If
+        NetDns = newDns
+        Blueprint_SaveNetConfig()
+        VCon_Print(0, @"DNS updated to ")
+        Net_PrintIp(0, NetDns)
+        VCon_PrintLine(0, @" (saved to DRAWER:BLUEPRNT.TXT)")
+        Exit Sub
+    End If
+
+    If argPtr <> 0 AndAlso StrStartsWithI(argPtr, @"ip ") <> 0 Then
+        Dim p As UByte Ptr = argPtr + 3
+        Dim vals(0 To 3) As UInteger
+        Dim cnt As Integer = 0
+        While p[0] <> 0 And cnt < 4
+            While p[0] = 32 Or p[0] = 9 : p += 1 : Wend
+            If p[0] = 0 Then Exit While
+            If Net_ParseIp(p, vals(cnt)) = 0 Then
+                VCon_PrintLine(0, @"Usage: NET IP <ip> [mask] [gw] [dns]")
+                Exit Sub
+            End If
+            cnt += 1
+            While p[0] <> 0 And p[0] <> 32 And p[0] <> 9 : p += 1 : Wend
+        Wend
+        If cnt = 0 Then
+            VCon_PrintLine(0, @"Usage: NET IP <ip> [mask] [gw] [dns]")
+            Exit Sub
+        End If
+        NetIp = vals(0)
+        If cnt >= 2 Then NetMask = vals(1)
+        If cnt >= 3 Then NetGateway = vals(2)
+        If cnt >= 4 Then NetDns = vals(3)
+        NetModeDhcp = 0
+        Arp_Clear()
+        Blueprint_SaveNetConfig()
+        VCon_Print(0, @"Static IPv4 set: IP=")
+        Net_PrintIp(0, NetIp)
+        VCon_Print(0, @" MASK=")
+        Net_PrintIp(0, NetMask)
+        VCon_Print(0, @" GW=")
+        Net_PrintIp(0, NetGateway)
+        VCon_Print(0, @" DNS=")
+        Net_PrintIp(0, NetDns)
+        VCon_PrintLine(0, @" (saved)")
         Exit Sub
     End If
 
@@ -4266,14 +4904,18 @@ Sub Cmd_Net(ByVal argPtr As UByte Ptr)
     VCon_PrintUInt(0, NicTxPackets)
     VCon_Print(0, @" | RX=")
     VCon_PrintUInt(0, NicRxPackets)
-    VCon_NewLine(0)
+    VCon_Print(0, @" | Mode=")
+    If NetModeDhcp <> 0 Then VCon_PrintLine(0, @"DHCP") Else VCon_PrintLine(0, @"STATIC")
     VCon_Print(0, @"IPv4: ")
     Net_PrintIp(0, NetIp)
+    VCon_Print(0, @" | MASK=")
+    Net_PrintIp(0, NetMask)
     VCon_Print(0, @" | GW=")
     Net_PrintIp(0, NetGateway)
     VCon_Print(0, @" | DNS=")
     Net_PrintIp(0, NetDns)
-    VCon_PrintLine(0, @"  (Try 'PING 10.0.2.2' or 'ARP')")
+    VCon_NewLine(0)
+    VCon_PrintLine(0, @"Usage: NET [DHCP | IP <ip> [mask] [gw] [dns] | DNS <ip> | TEST | POLL]")
 End Sub
 
 Sub Cmd_Rooms()
@@ -4564,6 +5206,7 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     tss_init()
     Sched_Init()
     Shell_Init()
+    HouseFS_StreamInit()
     Net_Init()
 
     VCon_PrintLine(0, @"HOME - Personal Digital Dwelling")
@@ -4599,6 +5242,11 @@ Sub kernel_main cdecl Alias "kernel_main" ()
             VCon_PrintUInt(0, CUInt(DrvCount))
             VCon_PrintLine(0, @" | PATIO/MAILBOX: OFF")
         End If
+        If BpNetHasIp   <> 0 Then NetIp      = BpNetIp
+        If BpNetHasMask <> 0 Then NetMask    = BpNetMask
+        If BpNetHasGw   <> 0 Then NetGateway = BpNetGw
+        If BpNetHasDns  <> 0 Then NetDns     = BpNetDns
+        NetModeDhcp = BpNetModeDhcp
     Else
         VCon_PrintLine(0, @"Storage: [WARN] No IDE/ATA Primary Master detected.")
     End If
@@ -4610,6 +5258,16 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     If ConsoleHiResCfg <> 0 And HiResAvailable <> 0 Then HiRes_Enable()
     SchedEnabled = 1
     Cpu_EnableInterrupts()
+    If NetModeDhcp <> 0 And NicPresent <> 0 Then
+        VCon_PrintLine(0, @"Network: Requesting DHCP lease...")
+        If Dhcp_Request() <> 0 Then
+            VCon_Print(0, @"Network: DHCP OK -> ")
+            Net_PrintIp(0, NetIp)
+            VCon_NewLine(0)
+        Else
+            VCon_PrintLine(0, @"Network: DHCP timed out (using fallback IPv4).")
+        End If
+    End If
 
     VCon_PrintLine(0, @"Try 'LOOK', 'GO SHELF', 'EDIT SHELF:NOTES.TXT', 'RUN SHELF:WELCOME.BAS', 'HELP'")
     Shell_PrintPrompt()

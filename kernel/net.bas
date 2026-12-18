@@ -22,6 +22,13 @@
 #define DNS_CLIENT_PORT   49152
 #define DNS_MAX_PKT       256
 
+#define DHCP_CLIENT_PORT  68
+#define DHCP_SERVER_PORT  67
+#define DHCP_MSG_DISCOVER 1
+#define DHCP_MSG_OFFER    2
+#define DHCP_MSG_REQUEST  3
+#define DHCP_MSG_ACK      5
+
 Type ArpEntry
     Valid As UByte
     Pad0  As UByte
@@ -64,9 +71,22 @@ Dim Shared DnsNextPort   As UShort
 Dim Shared DnsRxBuf(0 To DNS_MAX_PKT - 1) As UByte
 Dim Shared DnsRxLen      As UInteger
 
+' Freestanding DHCP Client State (.bss)
+Dim Shared NetModeDhcp    As UByte
+Dim Shared DhcpWaitActive As UByte
+Dim Shared DhcpGotType    As UByte
+Dim Shared DhcpXid        As UInteger
+Dim Shared DhcpOfferIp    As UInteger
+Dim Shared DhcpServerIp   As UInteger
+Dim Shared DhcpMask       As UInteger
+Dim Shared DhcpGw         As UInteger
+Dim Shared DhcpDns        As UInteger
+Dim Shared DhcpPktBuf(0 To 575) As UByte
+
 Declare Sub Net_Poll()
 Declare Sub Net_DispatchTransport(ByVal proto As UByte, ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal ttl As UByte, ByVal payPtr As UByte Ptr, ByVal payLen As UInteger)
 Declare Sub Tcp_HandlePacket(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal seg As UByte Ptr, ByVal segLen As UInteger)
+Declare Sub Dhcp_HandlePacket(ByVal pkt As UByte Ptr, ByVal pktLen As UInteger)
 Declare Sub VCon_PrintHexByte(ByVal taskId As Integer, ByVal b As UByte)
 Declare Sub VCon_PrintHexWord(ByVal taskId As Integer, ByVal w As UShort)
 
@@ -120,6 +140,28 @@ Sub Net_PrintIp(ByVal taskId As Integer, ByVal ip As UInteger)
     VCon_PrintUInt(taskId, (ip Shr 24) And &hFF)
 End Sub
 
+Function Net_FormatIp(ByVal ip As UInteger, ByVal outBuf As UByte Ptr) As Integer
+    Dim posIdx As Integer = 0
+    For part As Integer = 0 To 3
+        Dim octVal As UInteger = (ip Shr (part * 8)) And &hFF
+        If octVal >= 100 Then
+            outBuf[posIdx] = CUByte(48 + (octVal \ 100)) : posIdx += 1
+            outBuf[posIdx] = CUByte(48 + ((octVal \ 10) Mod 10)) : posIdx += 1
+            outBuf[posIdx] = CUByte(48 + (octVal Mod 10)) : posIdx += 1
+        ElseIf octVal >= 10 Then
+            outBuf[posIdx] = CUByte(48 + (octVal \ 10)) : posIdx += 1
+            outBuf[posIdx] = CUByte(48 + (octVal Mod 10)) : posIdx += 1
+        Else
+            outBuf[posIdx] = CUByte(48 + octVal) : posIdx += 1
+        End If
+        If part < 3 Then
+            outBuf[posIdx] = 46 : posIdx += 1
+        End If
+    Next
+    outBuf[posIdx] = 0
+    Return posIdx
+End Function
+
 Function Net_ParseIp(ByVal s As UByte Ptr, ByRef outIp As UInteger) As Integer
     If s = 0 Then Return 0
     Dim idx As Integer = 0
@@ -164,15 +206,20 @@ Function Net_Checksum16(ByVal buf As UByte Ptr, ByVal byteLen As UInteger) As US
     Return CUShort((Not sum) And &hFFFF)
 End Function
 
-Sub Net_Init()
-    NetIp      = Net_PackIp(10, 0, 2, 15)
-    NetMask    = Net_PackIp(255, 255, 255, 0)
-    NetGateway = Net_PackIp(10, 0, 2, 2)
-    NetDns     = Net_PackIp(10, 0, 2, 3)
-    IpNextId   = 1
+Sub Arp_Clear()
     For i As Integer = 0 To ARP_TABLE_SIZE - 1
         ArpTable(i).Valid = 0
     Next
+End Sub
+
+Sub Net_Init()
+    NetIp       = Net_PackIp(10, 0, 2, 15)
+    NetMask     = Net_PackIp(255, 255, 255, 0)
+    NetGateway  = Net_PackIp(10, 0, 2, 2)
+    NetDns      = Net_PackIp(10, 0, 2, 3)
+    NetModeDhcp = 0
+    IpNextId    = 1
+    Arp_Clear()
 End Sub
 
 Sub Net_Idle()
@@ -300,13 +347,17 @@ Function Ip_NextHop(ByVal dstIp As UInteger) As UInteger
     Return NetGateway
 End Function
 
-Function Ip_SendPacket(ByVal dstIp As UInteger, ByVal proto As UByte, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
+Function Ip_SendPacketEx(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal proto As UByte, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
     If NicPresent = 0 Then Return 0
     If payloadLen > (NIC_MAX_FRAME - 34) Then Return 0
 
-    Dim nextHop As UInteger = Ip_NextHop(dstIp)
     Dim dstMac(0 To 5) As UByte
-    If Arp_Resolve(nextHop, @dstMac(0), 150) = 0 Then Return 0
+    If dstIp = &hFFFFFFFF Then
+        For m As Integer = 0 To 5 : dstMac(m) = &hFF : Next
+    Else
+        Dim nextHop As UInteger = Ip_NextHop(dstIp)
+        If Arp_Resolve(nextHop, @dstMac(0), 150) = 0 Then Return 0
+    End If
 
     For m As Integer = 0 To 5
         NetTxBuf(m)     = dstMac(m)
@@ -324,7 +375,7 @@ Function Ip_SendPacket(ByVal dstIp As UInteger, ByVal proto As UByte, ByVal payl
     NetTxBuf(22) = 64
     NetTxBuf(23) = proto
     Net_WriteBe16(@NetTxBuf(24), 0)
-    Net_WriteIp(@NetTxBuf(26), NetIp)
+    Net_WriteIp(@NetTxBuf(26), srcIp)
     Net_WriteIp(@NetTxBuf(30), dstIp)
     Dim hdrSum As UShort = Net_Checksum16(@NetTxBuf(14), 20)
     Net_WriteBe16(@NetTxBuf(24), hdrSum)
@@ -341,6 +392,10 @@ Function Ip_SendPacket(ByVal dstIp As UInteger, ByVal proto As UByte, ByVal payl
 
     If Nic_SendFrame(@NetTxBuf(0), frameLen) >= 0 Then Return 1
     Return 0
+End Function
+
+Function Ip_SendPacket(ByVal dstIp As UInteger, ByVal proto As UByte, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
+    Return Ip_SendPacketEx(NetIp, dstIp, proto, payload, payloadLen)
 End Function
 
 Sub Icmp_HandlePacket(ByVal srcIp As UInteger, ByVal ttl As UByte, ByVal pkt As UByte Ptr, ByVal pktLen As UInteger)
@@ -382,7 +437,7 @@ Sub Ip_HandlePacket(ByVal frame As UByte Ptr, ByVal length As UInteger)
     If Net_Checksum16(frame + 14, ihlBytes) <> 0 Then Exit Sub
 
     Dim dstIp As UInteger = Net_ReadIp(frame + 30)
-    If dstIp <> NetIp Then Exit Sub
+    If dstIp <> NetIp And dstIp <> &hFFFFFFFF And DhcpWaitActive = 0 Then Exit Sub
 
     Dim srcIp As UInteger = Net_ReadIp(frame + 26)
     Dim ttl   As UByte    = frame[22]
@@ -451,7 +506,7 @@ Function Udp_Checksum16(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal 
     Return csum
 End Function
 
-Function Udp_SendPacket(ByVal dstIp As UInteger, ByVal srcPort As UShort, ByVal dstPort As UShort, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
+Function Udp_SendPacketEx(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal srcPort As UShort, ByVal dstPort As UShort, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
     If payloadLen > (NIC_MAX_FRAME - 42) Then Return 0
     Dim udpLen As UInteger = 8 + payloadLen
 
@@ -464,10 +519,14 @@ Function Udp_SendPacket(ByVal dstIp As UInteger, ByVal srcPort As UShort, ByVal 
         MemCopyBytes(@UdpPktBuf(8), payload, payloadLen)
     End If
 
-    Dim uSum As UShort = Udp_Checksum16(NetIp, dstIp, @UdpPktBuf(0), udpLen)
+    Dim uSum As UShort = Udp_Checksum16(srcIp, dstIp, @UdpPktBuf(0), udpLen)
     Net_WriteBe16(@UdpPktBuf(6), uSum)
 
-    Return Ip_SendPacket(dstIp, IP_PROTO_UDP, @UdpPktBuf(0), udpLen)
+    Return Ip_SendPacketEx(srcIp, dstIp, IP_PROTO_UDP, @UdpPktBuf(0), udpLen)
+End Function
+
+Function Udp_SendPacket(ByVal dstIp As UInteger, ByVal srcPort As UShort, ByVal dstPort As UShort, ByVal payload As UByte Ptr, ByVal payloadLen As UInteger) As Integer
+    Return Udp_SendPacketEx(NetIp, dstIp, srcPort, dstPort, payload, payloadLen)
 End Function
 
 Function Dns_SkipName(ByVal buf As UByte Ptr, ByVal bufLen As UInteger, ByVal off As UInteger, ByRef outNextOff As UInteger) As Integer
@@ -585,6 +644,9 @@ Sub Udp_HandlePacket(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal pkt
         MemCopyBytes(@DnsRxBuf(0), payPtr, payLen)
         DnsRxLen = payLen
         Dns_ParseReply(@DnsRxBuf(0), DnsRxLen)
+    End If
+    If srcPort = DHCP_SERVER_PORT And dstPort = DHCP_CLIENT_PORT And DhcpWaitActive <> 0 Then
+        Dhcp_HandlePacket(payPtr, payLen)
     End If
 End Sub
 
@@ -1234,3 +1296,183 @@ Sub Tcp_ReleaseOwner(ByVal tid As Integer)
         End If
     Next
 End Sub
+
+
+' ============================================================================
+' Milestone 12: Freestanding DHCP Client (UDP 68 -> 67, RFC 2131 DORA)
+' ============================================================================
+Sub Dhcp_HandlePacket(ByVal pkt As UByte Ptr, ByVal pktLen As UInteger)
+    If pktLen < 244 Then Exit Sub
+    If pkt[0] <> 2 Or pkt[1] <> 1 Or pkt[2] <> 6 Then Exit Sub
+    If Net_ReadBe32(pkt + 4) <> DhcpXid Then Exit Sub
+    For m As Integer = 0 To 5
+        If pkt[28 + m] <> NicCur.Mac(m) Then Exit Sub
+    Next
+    ' Verify DHCP magic cookie: 99.130.83.99 (0x63825363)
+    If pkt[236] <> &h63 Or pkt[237] <> &h82 Or pkt[238] <> &h53 Or pkt[239] <> &h63 Then Exit Sub
+
+    Dim yiaddr As UInteger = Net_ReadIp(pkt + 16)
+    Dim siaddr As UInteger = Net_ReadIp(pkt + 20)
+    Dim msgType As UByte = 0
+    Dim optSrv  As UInteger = siaddr
+    Dim optMask As UInteger = 0
+    Dim optGw   As UInteger = 0
+    Dim optDns  As UInteger = 0
+
+    Dim posIdx As UInteger = 240
+    While posIdx < pktLen
+        Dim opt As UByte = pkt[posIdx]
+        If opt = 255 Then Exit While
+        If opt = 0 Then
+            posIdx += 1
+            Continue While
+        End If
+        If posIdx + 1 >= pktLen Then Exit While
+        Dim oLen As UInteger = CUInt(pkt[posIdx + 1])
+        If posIdx + 2 + oLen > pktLen Then Exit While
+        Dim dPtr As UByte Ptr = pkt + posIdx + 2
+
+        If opt = 53 And oLen >= 1 Then
+            msgType = dPtr[0]
+        ElseIf opt = 1 And oLen >= 4 Then
+            optMask = Net_ReadIp(dPtr)
+        ElseIf opt = 3 And oLen >= 4 Then
+            optGw = Net_ReadIp(dPtr)
+        ElseIf opt = 6 And oLen >= 4 Then
+            optDns = Net_ReadIp(dPtr)
+        ElseIf opt = 54 And oLen >= 4 Then
+            optSrv = Net_ReadIp(dPtr)
+        End If
+        posIdx += 2 + oLen
+    Wend
+
+    If msgType = DHCP_MSG_OFFER Or msgType = DHCP_MSG_ACK Then
+        If yiaddr <> 0 Then DhcpOfferIp = yiaddr
+        If optSrv <> 0 Then DhcpServerIp = optSrv
+        If optMask <> 0 Then DhcpMask = optMask
+        If optGw <> 0 Then DhcpGw = optGw
+        If optDns <> 0 Then DhcpDns = optDns
+        DhcpGotType = msgType
+    End If
+End Sub
+
+Function Dhcp_SendMsg(ByVal msgType As UByte, ByVal reqIp As UInteger, ByVal srvIp As UInteger) As Integer
+    For i As Integer = 0 To 319 : DhcpPktBuf(i) = 0 : Next
+    DhcpPktBuf(0) = 1                   ' BOOTREQUEST
+    DhcpPktBuf(1) = 1                   ' Ethernet
+    DhcpPktBuf(2) = 6                   ' MAC len
+    DhcpPktBuf(3) = 0
+    Net_WriteBe32(@DhcpPktBuf(4), DhcpXid)
+    Net_WriteBe16(@DhcpPktBuf(10), &h8000) ' Broadcast flag
+    For m As Integer = 0 To 5 : DhcpPktBuf(28 + m) = NicCur.Mac(m) : Next
+
+    ' DHCP magic cookie
+    DhcpPktBuf(236) = &h63 : DhcpPktBuf(237) = &h82
+    DhcpPktBuf(238) = &h53 : DhcpPktBuf(239) = &h63
+
+    Dim p As Integer = 240
+    ' Option 53: DHCP Message Type
+    DhcpPktBuf(p) = 53 : DhcpPktBuf(p + 1) = 1 : DhcpPktBuf(p + 2) = msgType
+    p += 3
+
+    If msgType = DHCP_MSG_REQUEST Then
+        ' Option 50: Requested IP Address
+        DhcpPktBuf(p) = 50 : DhcpPktBuf(p + 1) = 4
+        Net_WriteIp(@DhcpPktBuf(p + 2), reqIp)
+        p += 6
+        ' Option 54: Server Identifier
+        If srvIp <> 0 Then
+            DhcpPktBuf(p) = 54 : DhcpPktBuf(p + 1) = 4
+            Net_WriteIp(@DhcpPktBuf(p + 2), srvIp)
+            p += 6
+        End If
+    End If
+
+    ' Option 55: Parameter Request List (1=Mask, 3=Router, 6=DNS)
+    DhcpPktBuf(p) = 55 : DhcpPktBuf(p + 1) = 3
+    DhcpPktBuf(p + 2) = 1 : DhcpPktBuf(p + 3) = 3 : DhcpPktBuf(p + 4) = 6
+    p += 5
+
+    ' Option 255: End
+    DhcpPktBuf(p) = 255
+    p += 1
+    If p < 300 Then p = 300
+
+    Return Udp_SendPacketEx(0, &hFFFFFFFF, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, @DhcpPktBuf(0), CUInt(p))
+End Function
+
+Function Dhcp_Request() As Integer
+    If NicPresent = 0 Then Return 0
+
+    DhcpXid = &h484D0000 Xor SystemTicks Xor (CUInt(NicCur.Mac(4)) Shl 8) Xor CUInt(NicCur.Mac(5))
+    If DhcpXid = 0 Then DhcpXid = &h484D1234
+    DhcpOfferIp  = 0
+    DhcpServerIp = 0
+    DhcpMask     = 0
+    DhcpGw       = 0
+    DhcpDns      = 0
+    DhcpGotType  = 0
+    DhcpWaitActive = 1
+
+    ' Phase 1: DISCOVER -> OFFER (2 attempts, 1.5s each)
+    Dim gotOffer As Integer = 0
+    For attempt As Integer = 0 To 1
+        DhcpGotType = 0
+        If Dhcp_SendMsg(DHCP_MSG_DISCOVER, 0, 0) <> 0 Then
+            Dim tStart As UInteger = SystemTicks
+            While (SystemTicks - tStart) < 150
+                Net_Poll()
+                If DhcpGotType = DHCP_MSG_OFFER And DhcpOfferIp <> 0 Then
+                    gotOffer = 1
+                    Exit While
+                End If
+                Dim k As UByte = Kbd_Dequeue()
+                If k = 27 Or k = 3 Then
+                    DhcpWaitActive = 0
+                    Return 0
+                End If
+                Net_Idle()
+            Wend
+        End If
+        If gotOffer <> 0 Then Exit For
+    Next
+
+    If gotOffer = 0 Then
+        DhcpWaitActive = 0
+        Return 0
+    End If
+
+    ' Phase 2: REQUEST -> ACK (2 attempts, 1.5s each)
+    Dim gotAck As Integer = 0
+    For attempt As Integer = 0 To 1
+        DhcpGotType = 0
+        If Dhcp_SendMsg(DHCP_MSG_REQUEST, DhcpOfferIp, DhcpServerIp) <> 0 Then
+            Dim tStart As UInteger = SystemTicks
+            While (SystemTicks - tStart) < 150
+                Net_Poll()
+                If DhcpGotType = DHCP_MSG_ACK And DhcpOfferIp <> 0 Then
+                    gotAck = 1
+                    Exit While
+                End If
+                Dim k As UByte = Kbd_Dequeue()
+                If k = 27 Or k = 3 Then
+                    DhcpWaitActive = 0
+                    Return 0
+                End If
+                Net_Idle()
+            Wend
+        End If
+        If gotAck <> 0 Then Exit For
+    Next
+
+    DhcpWaitActive = 0
+    If gotAck = 0 Then Return 0
+
+    NetIp = DhcpOfferIp
+    If DhcpMask <> 0 Then NetMask = DhcpMask Else NetMask = Net_PackIp(255, 255, 255, 0)
+    If DhcpGw <> 0 Then NetGateway = DhcpGw
+    If DhcpDns <> 0 Then NetDns = DhcpDns
+    NetModeDhcp = 1
+    Arp_Clear()
+    Return 1
+End Function
