@@ -25,8 +25,12 @@ SYS_TCP_SEND    equ 26
 SYS_TCP_RECV    equ 27
 SYS_TCP_CLOSE   equ 28
 SYS_DNS_RESOLVE equ 29
+SYS_FILE_OPEN   equ 34
+SYS_FILE_READ   equ 35
+SYS_FILE_WRITE  equ 36
+SYS_FILE_CLOSE  equ 38
 
-MAX_DL_BYTES    equ 16384       ; HouseFS HFS_MAX_FILE_BYTES
+STREAM_CHUNK    equ 1024        ; Ring 3 streaming chunk (no 16 KB staging cap)
 CTRL_TIMEOUT    equ 500         ; 5.0s @ 100 Hz
 DATA_TIMEOUT    equ 300         ; 3.0s @ 100 Hz
 
@@ -619,7 +623,16 @@ do_get:
     cmp eax, 200
     jae .g_close_abort
 
-    ; Download loop into dl_buf (up to MAX_DL_BYTES)
+    ; Open ENTRY: quarantine file for streaming write (mode=2)
+    mov eax, SYS_FILE_OPEN
+    mov ebx, entry_path
+    mov ecx, 2
+    xor edx, edx
+    int 0x80
+    cmp eax, -1
+    je .g_write_fail
+    mov [file_fd], eax
+
     mov dword [dl_len], 0
     mov dword [dl_trunc], 0
     mov eax, SYS_GET_TICKS
@@ -633,46 +646,54 @@ do_get:
     mov edx, 512
     int 0x80
     cmp eax, -1
-    je .g_rx_done
+    jne .g_not_eof
+    mov dword [dl_exit_why], 1
+    mov [dl_last_err], eax
+    jmp .g_rx_done
+.g_not_eof:
     test eax, eax
     jz .g_rx_idle
 
-    ; Got EAX bytes
     mov [last_n], eax
     mov eax, SYS_GET_TICKS
     int 0x80
     mov [last_rx_tick], eax
 
-    mov eax, [dl_len]
-    mov ecx, [last_n]
-    mov edx, MAX_DL_BYTES
-    sub edx, eax                ; remaining space in dl_buf
-    cmp ecx, edx
-    jbe .g_copy_ok
-    mov dword [dl_trunc], 1
-    mov ecx, edx
-.g_copy_ok:
-    test ecx, ecx
-    jz .g_rx_loop
-    mov edi, dl_buf
-    add edi, eax
-    mov esi, data_rx_buf
-    add [dl_len], ecx
-    rep movsb
+    mov eax, SYS_FILE_WRITE
+    mov ebx, [file_fd]
+    mov ecx, data_rx_buf
+    mov edx, [last_n]
+    int 0x80
+    cmp eax, -1
+    jne .g_wrote_ok
+    mov dword [dl_exit_why], 5
+    mov [dl_last_err], eax
+    jmp .g_rx_done
+.g_wrote_ok:
+    add [dl_len], eax
     jmp .g_rx_loop
 
 .g_rx_idle:
     mov eax, SYS_GET_KEY
     int 0x80
     cmp al, 27
-    je .g_rx_done
+    jne .g_chk_c
+    mov dword [dl_exit_why], 2
+    jmp .g_rx_done
+.g_chk_c:
     cmp al, 3
-    je .g_rx_done
+    jne .g_chk_to
+    mov dword [dl_exit_why], 3
+    jmp .g_rx_done
+.g_chk_to:
     mov eax, SYS_GET_TICKS
     int 0x80
     sub eax, [last_rx_tick]
     cmp eax, DATA_TIMEOUT
-    jae .g_rx_done
+    jb .g_yield
+    mov dword [dl_exit_why], 4
+    jmp .g_rx_done
+.g_yield:
     mov eax, SYS_YIELD
     int 0x80
     jmp .g_rx_loop
@@ -683,19 +704,35 @@ do_get:
     int 0x80
     mov dword [data_sock], -1
 
+    cmp dword [file_fd], 0
+    jle .g_skip_fclose
+    mov eax, SYS_FILE_CLOSE
+    mov ebx, [file_fd]
+    int 0x80
+    mov dword [file_fd], -1
+.g_skip_fclose:
+
+    mov eax, SYS_FILE_CLOSE
+    mov ebx, [file_fd]
+    int 0x80
+    mov dword [file_fd], -1
+
     ; Read 226 transfer complete reply
     call ftp_read_reply
     cmp eax, -1
     je .g_lost
-
-    ; Save strictly into ENTRY: quarantine via SYS_WRITE_FILE (8)
-    mov eax, SYS_WRITE_FILE
-    mov ebx, entry_path
-    mov ecx, dl_buf
-    mov edx, [dl_len]
+    mov ebx, msg_dbg_why
+    call print_str
+    mov eax, SYS_PRINT_UINT
+    mov ebx, [dl_exit_why]
     int 0x80
-    cmp eax, -1
-    je .g_write_fail
+    mov ebx, msg_dbg_err
+    call print_str
+    mov eax, SYS_PRINT_UINT
+    mov ebx, [dl_last_err]
+    int 0x80
+    mov ebx, msg_nl
+    call print_str
 
     mov ebx, msg_saved
     call print_str
@@ -823,24 +860,25 @@ do_put:
     ret
 
 .p_do_read:
-    mov eax, SYS_READ_FILE
+    mov eax, SYS_FILE_OPEN
     mov ebx, local_path
-    mov ecx, dl_buf
-    mov edx, MAX_DL_BYTES
+    mov ecx, 1
+    xor edx, edx
     int 0x80
     cmp eax, -1
-    jne .p_read_ok
+    jne .p_open_ok
     mov ebx, msg_read_fail
     call print_str
     xor eax, eax
     ret
 
-.p_read_ok:
-    mov [dl_len], eax
+.p_open_ok:
+    mov [file_fd], eax
+    mov dword [dl_len], 0
 
     call ftp_open_pasv
     cmp eax, 1
-    jne .p_ret
+    jne .p_close_file_ret
 
     mov esi, cmd_stor_pfx
     mov edx, remote_name
@@ -856,18 +894,25 @@ do_put:
     cmp eax, 200
     jae .p_close_abort
 
-    ; Stream dl_buf in <= 1024-byte chunks over PASV data socket
-    mov dword [ul_pos], 0
 .p_tx_loop:
-    mov eax, [ul_pos]
-    mov edx, [dl_len]
-    sub edx, eax
+    mov eax, SYS_FILE_READ
+    mov ebx, [file_fd]
+    mov ecx, stream_buf
+    mov edx, STREAM_CHUNK
+    int 0x80
+    cmp eax, -1
+    je .p_tx_fail
+    test eax, eax
     jz .p_tx_done
-    cmp edx, 1024
-    jbe .p_tx_send
-    mov edx, 1024
-.p_tx_send:
-    mov ecx, dl_buf
+
+    mov [last_n], eax
+    mov dword [ul_pos], 0
+.p_tx_chunk:
+    mov eax, [ul_pos]
+    mov edx, [last_n]
+    sub edx, eax
+    jz .p_tx_loop
+    mov ecx, stream_buf
     add ecx, eax
     push edx
     mov eax, SYS_TCP_SEND
@@ -877,8 +922,17 @@ do_put:
     cmp eax, edx
     jne .p_tx_fail
     add [ul_pos], eax
-    jmp .p_tx_loop
+    add [dl_len], eax
+    jmp .p_tx_chunk
 
+.p_close_file_ret:
+    push eax
+    mov eax, SYS_FILE_CLOSE
+    mov ebx, [file_fd]
+    int 0x80
+    mov dword [file_fd], -1
+    pop eax
+    jmp .p_ret
 .p_tx_fail:
     mov ebx, msg_ul_fail
     call print_str
@@ -888,6 +942,11 @@ do_put:
     mov eax, SYS_TCP_CLOSE
     mov ebx, [data_sock]
     int 0x80
+
+    mov eax, SYS_FILE_CLOSE
+    mov ebx, [file_fd]
+    int 0x80
+    mov dword [file_fd], -1
     mov dword [data_sock], -1
 
     ; Read 226 transfer complete reply
@@ -1555,6 +1614,8 @@ msg_saved       db "Saved ", 0
 msg_saved_to    db " bytes to ", 0
 msg_quar_tag    db " (quarantined).", 10, 0
 msg_trunc       db "[WARN] File exceeded 16 KB HouseFS limit; truncated to 16384 B.", 10, 0
+msg_dbg_why     db "[DBG] rx exit=", 0
+msg_dbg_err     db " last=", 0
 msg_write_fail  db "ERROR: Failed writing file to ENTRY: (Floor full or denied).", 10, 0
 msg_anykey      db "Press any key to exit...", 10, 0
 msg_dot         db ".", 0
@@ -1608,6 +1669,8 @@ multi_code      resd 1
 dl_len          resd 1
 ul_pos          resd 1
 dl_trunc        resd 1
+dl_exit_why     resd 1
+dl_last_err     resd 1
 last_n          resd 1
 rl_prompt       resd 1
 rl_buf          resd 1
@@ -1630,5 +1693,6 @@ last_reply      resb 256
 ctrl_rx_buf     resb 512
 data_rx_buf     resb 512
 out_buf         resb 520
-dl_buf          resb MAX_DL_BYTES
+file_fd         resd 1
+stream_buf      resb STREAM_CHUNK
 bss_end:

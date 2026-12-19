@@ -17,7 +17,8 @@ import sys
 
 SECTOR_SIZE = 512
 TOTAL_SECTORS = 32768  # 16 MB
-MAX_HFS_FILE_BYTES = 16384
+MAX_HFS_FILE_BYTES = 4 * 1024 * 1024  # 4 MB (.HXP streaming payload window)
+MAX_DRV_FILE_BYTES = 16384
 
 # Room IDs (must match kernel/main.bas)
 ROOM_UTILITY  = 0
@@ -215,8 +216,9 @@ def main():
         fname = os.path.basename(path).upper()
         with open(path, "rb") as f:
             data = f.read()
-        if len(data) > MAX_HFS_FILE_BYTES:
-            raise RuntimeError(f"{fname} ({len(data)} B) exceeds {MAX_HFS_FILE_BYTES} B HouseFS file limit!")
+        limit = MAX_DRV_FILE_BYTES if fname.endswith(".DRV") else MAX_HFS_FILE_BYTES
+        if len(data) > limit:
+            raise RuntimeError(f"{fname} ({len(data)} B) exceeds {limit} B HouseFS file limit!")
 
         if fname.endswith(".DRV"):
             builders[1].add_file(ROOM_DRAWER, fname, data, FLAG_NO_EXEC)

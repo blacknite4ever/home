@@ -31,7 +31,10 @@ SECTIONS
         *(.data*)
     }
 
-    .bss ALIGN(4096) : AT(ADDR(.bss) - KERNEL_VIRT_BASE)
+    /* Place .bss above the 0xA0000..0xFFFFF VGA/BIOS hole (physical 0x00100000+) */
+    . = KERNEL_VIRT_BASE + 0x00100000;
+
+    .bss (NOLOAD) : AT(ADDR(.bss) - KERNEL_VIRT_BASE)
     {
         _bss_start = .;
         *(COMMON)
@@ -40,4 +43,15 @@ SECTIONS
     }
 
     _kernel_end = .;
+
+    /DISCARD/ :
+    {
+        *(.comment*)
+        *(.note*)
+        *(.eh_frame*)
+        *(.fbctinf*)
+        *(.ctors*)
+        *(.dtors*)
+        *(.gnu*)
+    }
 }

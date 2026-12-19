@@ -145,7 +145,8 @@
 ' User Virtual Address Layout (home.md Section 4)
 #define USER_LOAD_BASE     &h00400000
 #define USER_STACK_BASE    &h00800000
-#define USER_STACK_TOP     &h00800FF0
+#define USER_STACK_PAGES   8
+#define USER_STACK_TOP     &h00807FF0
 
 ' Scheduler & Task Limits
 #define MAX_TASKS          8
@@ -234,10 +235,10 @@
 #define SYS_AUDIO_STOP       41
 #define SYS_AUDIO_FM         42
 #define SYS_AUDIO_STATUS     43
-#define SYS_AUDIO_WRITE      40
-#define SYS_AUDIO_STOP       41
-#define SYS_AUDIO_FM         42
-#define SYS_AUDIO_STATUS     43
+#define SYS_GFX_SET_MODE     44
+#define SYS_GFX_BLIT         45
+#define SYS_GFX_PALETTE      46
+#define SYS_GET_SCANCODE     47
 
 #define HFS_MAX_OPEN_FILES   16
 #define HFS_MODE_READ        1
@@ -581,6 +582,8 @@ Type TaskControlBlock
     VConAttr        As UByte
     KeyHead         As UByte
     KeyTail         As UByte
+    ScanHead        As UByte
+    ScanTail        As UByte
     SavedEsp        As UInteger
     KernelStackTop  As UInteger
     StackPhys       As UInteger
@@ -591,6 +594,7 @@ Type TaskControlBlock
     CpuTicks        As UInteger
     NameBuf(0 To 15) As UByte
     KeyBuf(0 To 15)  As UByte
+    ScanBuf(0 To 31) As UShort
     ArgsBuf(0 To TASK_ARGS_MAX - 1) As UByte
 End Type
 
@@ -687,6 +691,9 @@ Dim Shared BpNetGw         As UInteger
 Dim Shared BpNetDns        As UInteger
 Dim Shared HiResActive As UByte
 Dim Shared HiResShadowMode As UByte
+Dim Shared GfxOwnerTask As Integer
+Dim Shared GfxMode As UByte
+Dim Shared GfxActive As UByte
 Dim Shared ConCols As UByte
 Dim Shared ConRows As UByte
 Dim Shared ConActiveRow As UByte
@@ -1187,6 +1194,19 @@ Sub Vmm_DestroyUserPd(ByVal pdPhys As UInteger)
     Pmm_FreeFrame(pdPhys)
 End Sub
 
+Sub Vmm_SyncKernelPde(ByVal virtAddr As UInteger)
+    Dim pdeIdx As UInteger = virtAddr Shr 22
+    If pdeIdx < 768 Then Exit Sub
+    Dim kPde As UInteger = KernelPdVirt[pdeIdx]
+    For i As Integer = 1 To MAX_TASKS - 1
+        If Tasks(i).IsUser <> 0 And Tasks(i).PdPhys <> 0 And Tasks(i).PdPhys <> KernelPdPhys Then
+            Dim uPd As UInteger Ptr = Cast(UInteger Ptr, KERNEL_VIRT_BASE + Tasks(i).PdPhys)
+            uPd[pdeIdx] = kPde
+        End If
+    Next
+    load_cr3(get_cr3())
+End Sub
+
 ' ============================================================================
 ' Kernel User-Memory Validation Primitives (INT 0x80 Ring 3 Safety Contract)
 ' ============================================================================
@@ -1285,6 +1305,13 @@ Declare Sub HiRes_DrawCell(ByVal row As Integer, ByVal col As Integer, ByVal cel
 Declare Sub HiRes_DrawCursor(ByVal row As UByte, ByVal col As UByte)
 Declare Function HiRes_NearestVga16(ByVal rgbVal As UInteger) As UByte
 Declare Sub HiRes_BlitTrueColor(ByVal cells As HxpTermCell Ptr, ByVal cols As Integer, ByVal rows As Integer, ByVal curR As UByte, ByVal curC As UByte)
+Declare Sub Gfx_InitState()
+Declare Sub Gfx_SuspendForConsole()
+Declare Sub Gfx_ResumeForTask()
+Declare Sub Gfx_RestoreConsole()
+Declare Function Gfx_SetMode(ByVal tid As Integer, ByVal reqMode As UInteger) As Integer
+Declare Function Gfx_Blit(ByVal tid As Integer, ByVal userSrc As UInteger, ByVal flags As UInteger, ByVal pdPhys As UInteger) As Integer
+Declare Function Gfx_SetPalette(ByVal tid As Integer, ByVal startIdx As UInteger, ByVal count As UInteger, ByVal userRgb As UInteger, ByVal pdPhys As UInteger) As Integer
 
 Sub Vga_BlitTask(ByVal taskId As Integer)
     If taskId < 0 Or taskId >= MAX_TASKS Then Exit Sub
@@ -1307,9 +1334,18 @@ Sub Console_SwitchFocus(ByVal taskId As Integer)
     If taskId < 0 Or taskId >= MAX_TASKS Then Exit Sub
     If Tasks(taskId).State = TASK_UNUSED Or Tasks(taskId).State = TASK_DEAD Then Exit Sub
 
+    If GfxOwnerTask >= 0 And taskId <> GfxOwnerTask Then
+        Gfx_SuspendForConsole()
+    End If
+
     FocusedTask = taskId
     TaskMgrOpen = 0
-    Vga_BlitTask(FocusedTask)
+
+    If GfxOwnerTask = taskId And GfxMode <> 0 Then
+        Gfx_ResumeForTask()
+    Else
+        Vga_BlitTask(FocusedTask)
+    End If
 End Sub
 
 Sub VCon_Clear(ByVal taskId As Integer)
@@ -3228,6 +3264,23 @@ Function Task_PopKey(ByVal taskId As Integer) As UByte
     Return keyByte
 End Function
 
+Sub Task_PushScancode(ByVal taskId As Integer, ByVal scEvent As UShort)
+    If taskId <= 0 Or taskId >= MAX_TASKS Then Exit Sub
+    Dim nextHead As UByte = (Tasks(taskId).ScanHead + 1) And 31
+    If nextHead <> Tasks(taskId).ScanTail Then
+        Tasks(taskId).ScanBuf(Tasks(taskId).ScanHead) = scEvent
+        Tasks(taskId).ScanHead = nextHead
+    End If
+End Sub
+
+Function Task_PopScancode(ByVal taskId As Integer) As UShort
+    If taskId <= 0 Or taskId >= MAX_TASKS Then Return 0
+    If Tasks(taskId).ScanHead = Tasks(taskId).ScanTail Then Return 0
+    Dim ev As UShort = Tasks(taskId).ScanBuf(Tasks(taskId).ScanTail)
+    Tasks(taskId).ScanTail = (Tasks(taskId).ScanTail + 1) And 31
+    Return ev
+End Function
+
 Sub Task_SetArgs(ByVal taskId As Integer, ByVal argStr As UByte Ptr)
     If taskId <= 0 Or taskId >= MAX_TASKS Then Exit Sub
     If argStr = 0 Then
@@ -3262,6 +3315,8 @@ Sub Sched_Init()
         Tasks(i).VConAttr        = MAKE_COLOR(COLOR_LGRAY, COLOR_BLACK)
         Tasks(i).KeyHead         = 0
         Tasks(i).KeyTail         = 0
+        Tasks(i).ScanHead        = 0
+        Tasks(i).ScanTail        = 0
         Tasks(i).NameBuf(0)      = 0
         Tasks(i).ArgsBuf(0)      = 0
     Next
@@ -3294,6 +3349,7 @@ Sub Sched_ReapDeadTasks()
     Cpu_DisableInterrupts()
     For i As Integer = 1 To MAX_TASKS - 1
         If Tasks(i).State = TASK_DEAD And i <> CurrentTask Then
+            If GfxOwnerTask = i Then Gfx_RestoreConsole()
             Tcp_ReleaseOwner(i)
             HouseFS_ReleaseOwner(i)
             If Tasks(i).IsUser <> 0 And Tasks(i).PdPhys <> 0 And Tasks(i).PdPhys <> KernelPdPhys Then
@@ -3385,6 +3441,8 @@ Function Task_Spawn(ByVal taskName As ZString Ptr, ByVal entryAddr As UInteger, 
     Tasks(slot).CpuTicks        = 0
     Tasks(slot).KeyHead         = 0
     Tasks(slot).KeyTail         = 0
+    Tasks(slot).ScanHead        = 0
+    Tasks(slot).ScanTail        = 0
     Tasks(slot).VConAttr        = MAKE_COLOR(COLOR_LGREEN, COLOR_BLACK)
     CopyName(@Tasks(slot).NameBuf(0), taskName)
     Tasks(slot).ArgsBuf(0) = 0
@@ -3467,14 +3525,12 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
         Return -1
     End If
 
-    ' 4. Allocate Kernel Stack, Isolated User Page Directory & User Stack
+    ' 4. Allocate Kernel Stack, Isolated User Page Directory & 32 KB User Stack
     Dim stackPhys As UInteger = Pmm_AllocLowFrame()
     Dim userPd    As UInteger = Vmm_CreateUserPd()
-    Dim uStkPhys  As UInteger = Pmm_AllocFrame()
 
-    If stackPhys = 0 Or userPd = 0 Or uStkPhys = 0 Then
+    If stackPhys = 0 Or userPd = 0 Then
         If stackPhys <> 0 Then Pmm_FreeFrame(stackPhys)
-        If uStkPhys  <> 0 Then Pmm_FreeFrame(uStkPhys)
         If userPd    <> 0 Then Vmm_DestroyUserPd(userPd)
         HouseFS_StreamClose(hxpFd)
         Cpu_EnableInterrupts()
@@ -3484,16 +3540,19 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
 
     Dim pdVirt As UInteger Ptr = Cast(UInteger Ptr, KERNEL_VIRT_BASE + userPd)
 
-    ' Map 4 KB Ring 3 User Stack at 0x00800000
-    If Vmm_MapPage(pdVirt, USER_STACK_BASE, uStkPhys, PAGE_WRITABLE Or PAGE_USER) = 0 Then
-        Pmm_FreeFrame(stackPhys)
-        Pmm_FreeFrame(uStkPhys)
-        Vmm_DestroyUserPd(userPd)
-        HouseFS_StreamClose(hxpFd)
-        Cpu_EnableInterrupts()
-        errCode = 8
-        Return -1
-    End If
+    ' Map 32 KB (8 x 4 KB) Ring 3 User Stack at 0x00800000..0x00807FFF
+    For spg As UInteger = 0 To USER_STACK_PAGES - 1
+        Dim uStkPhys As UInteger = Pmm_AllocFrame()
+        If uStkPhys = 0 Or Vmm_MapPage(pdVirt, USER_STACK_BASE + (spg * PAGE_SIZE), uStkPhys, PAGE_WRITABLE Or PAGE_USER) = 0 Then
+            If uStkPhys <> 0 Then Pmm_FreeFrame(uStkPhys)
+            Pmm_FreeFrame(stackPhys)
+            Vmm_DestroyUserPd(userPd)
+            HouseFS_StreamClose(hxpFd)
+            Cpu_EnableInterrupts()
+            errCode = 8
+            Return -1
+        End If
+    Next
 
     ' Map & Stream Code + Data + zeroed BSS directly into 4 KB user pages
     Dim totalImgBytes As UInteger = payloadBytes + hdr->BssSize
@@ -3580,6 +3639,8 @@ Function Task_SpawnHxpArgs(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
     Tasks(slot).CpuTicks        = 0
     Tasks(slot).KeyHead         = 0
     Tasks(slot).KeyTail         = 0
+    Tasks(slot).ScanHead        = 0
+    Tasks(slot).ScanTail        = 0
     Tasks(slot).VConAttr        = MAKE_COLOR(COLOR_YELLOW, COLOR_BLACK)
     If customName <> 0 Then
         CopyName(@Tasks(slot).NameBuf(0), customName)
@@ -3610,6 +3671,7 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
     End If
 
     If taskId = CurrentTask Then
+        If GfxOwnerTask = taskId Then Gfx_RestoreConsole()
         Tasks(taskId).State = TASK_DEAD
         If FocusedTask = taskId Then
             FocusedTask = 0
@@ -3620,6 +3682,7 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
         Return 1
     End If
 
+    If GfxOwnerTask = taskId Then Gfx_RestoreConsole()
     HouseFS_ReleaseOwner(taskId)
     Tcp_ReleaseOwner(taskId)
     If Tasks(taskId).IsUser <> 0 And Tasks(taskId).PdPhys <> 0 And Tasks(taskId).PdPhys <> KernelPdPhys Then
@@ -3684,6 +3747,7 @@ Function Sched_SwitchNext(ByVal currentEsp As UInteger, ByVal forceSwitch As Int
     CurrentTask = nextTask
     Tasks(CurrentTask).State = TASK_RUNNING
     Tasks(CurrentTask).SliceLeft = Tasks(CurrentTask).Priority * 2
+    If CurrentTask = 0 And FocusedTask > 0 Then Tasks(0).SliceLeft = 1
 
     ' Update TSS ESP0 for Ring 3 -> Ring 0 interrupt transitions & switch Page Directory
     tss_set_esp0(Tasks(CurrentTask).KernelStackTop)
@@ -3871,7 +3935,11 @@ End Sub
 Sub TaskMgr_HandleKey(ByVal keyByte As UByte)
     If keyByte = 27 Or keyByte = KEY_HOTKEY_TASKMGR Then
         TaskMgrOpen = 0
-        Vga_BlitTask(FocusedTask)
+        If GfxOwnerTask = FocusedTask And GfxMode <> 0 Then
+            Gfx_ResumeForTask()
+        Else
+            Vga_BlitTask(FocusedTask)
+        End If
         Exit Sub
     End If
 
@@ -3985,6 +4053,22 @@ Sub Kbd_OnIrq()
 
     Dim isRelease As UByte = (sc And &h80)
     Dim code As UByte = (sc And &h7F)
+    Dim wasExt As UByte = KbdExtended
+
+    ' Forward raw Set-1 make/break scancodes to focused Ring 3 task (skip kernel hotkeys)
+    If FocusedTask > 0 And TaskMgrOpen = 0 Then
+        Dim isKernelHotkey As Integer = 0
+        If wasExt = 0 And isRelease = 0 And KbdAlt <> 0 Then
+            If code = &h0F Or code = &h01 Or code = &h31 Or code = &h23 Or code = &h14 Then
+                isKernelHotkey = 1
+            End If
+        End If
+        If isKernelHotkey = 0 Then
+            Dim rawEv As UShort = CUShort(code) Or CUShort(isRelease)
+            If wasExt <> 0 Then rawEv = rawEv Or &h0100
+            Task_PushScancode(FocusedTask, rawEv)
+        End If
+    End If
 
     If KbdExtended <> 0 Then
         KbdExtended = 0
@@ -4271,6 +4355,7 @@ Function isr_handler cdecl Alias "isr_handler" (ByVal frame As InterruptFrame Pt
     ' If exception came from Ring 3 user space, isolate & terminate offending task!
     If (frame->cs And 3) = 3 And CurrentTask > 0 Then
         Dim badId As Integer = CurrentTask
+        If GfxOwnerTask = badId Then Gfx_RestoreConsole()
         Tasks(badId).State = TASK_DEAD
         TaskMgrDirty = 1
 
@@ -4358,6 +4443,7 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
 
     If sysNum = SYS_EXIT Then
         If tid > 0 Then
+            If GfxOwnerTask = tid Then Gfx_RestoreConsole()
             Tasks(tid).State = TASK_DEAD
             TaskMgrDirty = 1
             If FocusedTask = tid Then
@@ -4978,43 +5064,14 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
         Else
             frame->eax = 0
         End If
-    ElseIf sysNum = SYS_AUDIO_WRITE Then
-        frame->eax = &hFFFFFFFF
-        Dim pcmLen As UInteger = frame->ecx
-        If AudioPresent <> 0 AndAlso AudioCur.WritePcmFn <> 0 Then
-            If pcmLen = 0 Then
-                frame->eax = 0
-            ElseIf pcmLen <= 4096 AndAlso CopyFromUser(@FileIoBuf(0), frame->ebx, pcmLen, pdPhys) <> 0 Then
-                Dim fnWr As Function cdecl (ByVal p As UByte Ptr, ByVal l As UInteger, ByVal fmt As UInteger) As Integer
-                fnWr = Cast(Any Ptr, AudioCur.WritePcmFn)
-                Dim qn As Integer = fnWr(@FileIoBuf(0), pcmLen, frame->edx)
-                If qn >= 0 Then frame->eax = CUInt(qn)
-            End If
-        End If
-    ElseIf sysNum = SYS_AUDIO_STOP Then
-        frame->eax = &hFFFFFFFF
-        If AudioPresent <> 0 AndAlso AudioCur.StopFn <> 0 Then
-            Dim fnStp As Sub cdecl ()
-            fnStp = Cast(Any Ptr, AudioCur.StopFn)
-            fnStp()
-            frame->eax = 0
-        End If
-    ElseIf sysNum = SYS_AUDIO_FM Then
-        frame->eax = &hFFFFFFFF
-        If AudioPresent <> 0 AndAlso AudioCur.FmWriteFn <> 0 Then
-            Dim fnFm As Sub cdecl (ByVal reg As UInteger, ByVal value As UByte)
-            fnFm = Cast(Any Ptr, AudioCur.FmWriteFn)
-            fnFm(frame->ebx And &h1FF, CUByte(frame->ecx And &hFF))
-            frame->eax = 0
-        End If
-    ElseIf sysNum = SYS_AUDIO_STATUS Then
-        If AudioPresent <> 0 AndAlso AudioCur.StatusFn <> 0 Then
-            Dim fnSt As Function cdecl () As UInteger
-            fnSt = Cast(Any Ptr, AudioCur.StatusFn)
-            frame->eax = fnSt()
-        Else
-            frame->eax = 0
-        End If
+    ElseIf sysNum = SYS_GFX_SET_MODE Then
+        frame->eax = CUInt(Gfx_SetMode(tid, frame->ebx))
+    ElseIf sysNum = SYS_GFX_BLIT Then
+        frame->eax = CUInt(Gfx_Blit(tid, frame->ebx, frame->ecx, pdPhys))
+    ElseIf sysNum = SYS_GFX_PALETTE Then
+        frame->eax = CUInt(Gfx_SetPalette(tid, frame->ebx, frame->ecx, frame->edx, pdPhys))
+    ElseIf sysNum = SYS_GET_SCANCODE Then
+        frame->eax = CUInt(Task_PopScancode(tid))
     Else
         frame->eax = &hFFFFFFFF
     End If
@@ -5836,6 +5893,7 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     Shell_Init()
     HouseFS_StreamInit()
     Net_Init()
+    Gfx_InitState()
 
     VCon_PrintLine(0, @"HOME - Personal Digital Dwelling")
     VCon_PrintLine(0, @"Higher-Half 4 KB Paging | HouseFS v1.1 | Utility Apps")
@@ -5923,6 +5981,7 @@ Sub kernel_main cdecl Alias "kernel_main" ()
             If keyByte = 0 Then
                 Cpu_Halt()
             ElseIf keyByte = KEY_HOTKEY_TASKMGR Then
+                If GfxActive <> 0 Then Gfx_SuspendForConsole()
                 TaskMgrOpen = 1
                 TaskMgrSelected = FocusedTask
                 TaskMgr_Render()

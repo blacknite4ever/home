@@ -2,7 +2,8 @@
 ; Home Loadable Ring 0 Sound Blaster 16 Driver (DRAWER:SB16.DRV)
 ; Slot: 0xD0010000 | ABI: HDRV v1
 ; - Probes DSP at 0x220, then 0x240 (requires DSP v4.xx / SB16+)
-; - 8-bit/16-bit Auto-Init ISA DMA double-buffered PCM (4 KB = 2 x 2048 B)
+; - 8-bit/16-bit Auto-Init ISA DMA (4 KB) fed by a 32 KB Ring 0 IRQ ring buffer
+; - Native SB16 5-bit Mixer (0x30..0x35) + hardware volume via FM reg 0x1FF
 ; - OPL2/OPL3 FM synth at 0x388..0x38B (with ISA-paced register delays)
 ; ============================================================================
 
@@ -18,6 +19,8 @@ KERN_VIRT_BASE  equ 0xC0000000
 ISA_DMA_LIMIT   equ 0x01000000      ; 16 MB (24-bit ISA DMA ceiling)
 HALF_BYTES      equ 2048
 BUF_BYTES       equ 4096
+RING_SIZE       equ 32768           ; 32 KB Ring 0 PCM buffer (~186 ms @ 44.1kHz stereo)
+RING_MASK       equ 32767
 
 OPL_ADDR0       equ 0x388
 OPL_DATA0       equ 0x389
@@ -75,7 +78,6 @@ drv_init:
     jnz .irq_7
     test al, 0x08
     jnz .irq_10
-    ; Default to IRQ 5 and program Mixer 0x80
     mov bl, 0x80
     mov bh, 0x02
     call mixer_write
@@ -139,28 +141,30 @@ drv_init:
     add eax, KERN_VIRT_BASE
     mov [g_dma_virt], eax
 
-    ; Initialize buffer/playback state
+    ; Initialize playback & 32 KB ring buffer state
     mov dword [g_cur_fmt], 22050
     mov word [g_sample_rate], 22050
     mov byte [g_playing], 0
     mov byte [g_is_16bit], 0
     mov byte [g_is_stereo], 0
     mov byte [g_play_half], 0
-    mov byte [g_write_half], 0
-    mov byte [g_free_mask], 0x03
     mov byte [g_had_data0], 0
     mov byte [g_had_data1], 0
-    mov dword [g_write_off], 0
+    mov dword [g_ring_head], 0
+    mov dword [g_ring_tail], 0
+    mov dword [g_ring_count], 0
 
-    ; Set audible mixer defaults (Master, Voice, FM) & enable speaker
-    mov bl, 0x22
-    mov bh, 0xEE
+    ; Set full-scale SB16 + SB Pro mixer defaults & enable DSP speaker
+    mov cl, 31                      ; 100% Master & Voice
+    call sb16_set_vol
+    mov bl, 0x34                    ; SB16 FM L
+    mov bh, 0xE0
     call mixer_write
-    mov bl, 0x04
-    mov bh, 0xEE
+    mov bl, 0x35                    ; SB16 FM R
+    mov bh, 0xE0
     call mixer_write
-    mov bl, 0x26
-    mov bh, 0xCC
+    mov bl, 0x26                    ; SB Pro FM
+    mov bh, 0xEE
     call mixer_write
     mov bl, 0xD1                    ; DSP Speaker ON
     call dsp_write
@@ -192,11 +196,11 @@ drv_init:
     xor ax, ax
     cmp byte [g_opl3_present], 0
     je .no_opl_flg
-    or ax, 0x01                     ; bit 0 = OPL3 present
+    or ax, 0x01
 .no_opl_flg:
     cmp byte [g_dma16], 0
     je .no_16_flg
-    or ax, 0x02                     ; bit 1 = 16-bit DMA capable
+    or ax, 0x02
 .no_16_flg:
     mov [g_audio_ops + 18], ax
     mov dword [g_audio_ops + 20], sb16_write_pcm
@@ -232,8 +236,43 @@ drv_init:
     ret
 
 ; ============================================================================
+; void sb16_set_vol(cl = 0..31)
+; Programs both native SB16 5-bit Mixer (0x30..0x33) and legacy SB Pro (0x22/0x04)
+; ============================================================================
+sb16_set_vol:
+    push ebx
+    push edx
+    cmp cl, 31
+    jbe .vol_ok
+    mov cl, 31
+.vol_ok:
+    mov bh, cl
+    shl bh, 3                       ; bits 7..3 = 5-bit gain (0x00..0xF8)
+    mov bl, 0x30                    ; SB16 Master L
+    call mixer_write
+    mov bl, 0x31                    ; SB16 Master R
+    call mixer_write
+    mov bl, 0x32                    ; SB16 Voice L
+    call mixer_write
+    mov bl, 0x33                    ; SB16 Voice R
+    call mixer_write
+
+    ; Mirror to legacy 4-bit SB Pro Master (0x22) and Voice (0x04)
+    mov al, cl
+    shr al, 1                       ; 0..15
+    mov bh, al
+    shl bh, 4
+    or  bh, al
+    mov bl, 0x22
+    call mixer_write
+    mov bl, 0x04
+    call mixer_write
+    pop edx
+    pop ebx
+    ret
+
+; ============================================================================
 ; int probe_sb16(dx = base_port)
-; Returns 1 if SB16 DSP (v4.xx+) responded to reset, else 0.
 ; ============================================================================
 probe_sb16:
     push ebx
@@ -242,13 +281,12 @@ probe_sb16:
     test eax, eax
     jz .no_sb
 
-    ; Query DSP version (command 0xE1 -> major, minor)
     mov bl, 0xE1
     call dsp_write
     call dsp_read
     cmp eax, 4
     jl .no_sb
-    call dsp_read                   ; discard minor version
+    call dsp_read
     mov eax, 1
     pop ebx
     ret
@@ -260,16 +298,15 @@ probe_sb16:
 
 ; ============================================================================
 ; void detect_opl3(void)
-; Classic Yamaha Timer 1 overflow check on 0x388/0x389.
 ; ============================================================================
 detect_opl3:
     mov byte [g_opl3_present], 0
 
     mov eax, 0x04
-    mov cl, 0x60                    ; mask & reset timers 1 & 2
+    mov cl, 0x60
     call opl_write_raw
     mov eax, 0x04
-    mov cl, 0x80                    ; reset IRQ flags
+    mov cl, 0x80
     call opl_write_raw
 
     mov dx, OPL_ADDR0
@@ -278,14 +315,13 @@ detect_opl3:
     test al, al
     jnz .opl_done
 
-    mov eax, 0x02                   ; Timer 1 = 0xFF
+    mov eax, 0x02
     mov cl, 0xFF
     call opl_write_raw
-    mov eax, 0x04                   ; start Timer 1
+    mov eax, 0x04
     mov cl, 0x21
     call opl_write_raw
 
-    ; Wait ~120 ISA bus reads (> 80 us Timer 1 overflow)
     mov ecx, 120
     mov dx, OPL_ADDR0
 .opl_wait:
@@ -293,7 +329,7 @@ detect_opl3:
     dec ecx
     jnz .opl_wait
 
-    mov bl, al                      ; save raw status byte
+    mov bl, al
     mov eax, 0x04
     mov cl, 0x60
     call opl_write_raw
@@ -302,17 +338,16 @@ detect_opl3:
     call opl_write_raw
 
     and bl, 0xE6
-    cmp bl, 0xC0                    ; Timer 1 + IRQ set, bits 1..2 clear (OPL3)
+    cmp bl, 0xC0
     je .opl3_found
     and bl, 0xE0
-    cmp bl, 0xC0                    ; OPL2 fallback
+    cmp bl, 0xC0
     jne .opl_done
     mov byte [g_opl3_present], 1
     jmp .opl_done
 
 .opl3_found:
     mov byte [g_opl3_present], 1
-    ; Enable OPL3 extension mode (Bank 1 reg 0x05 = 0x01)
     mov eax, 0x105
     mov cl, 0x01
     call opl_write_raw
@@ -321,9 +356,104 @@ detect_opl3:
     ret
 
 ; ============================================================================
+; void sb16_fill_half_from_ring(eax = half_idx [0|1]) — caller holds IF=0
+; Pulls up to HALF_BYTES (2048 B) from the 32 KB Ring 0 PCM ring into DMA half.
+; ============================================================================
+sb16_fill_half_from_ring:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    mov ebx, eax                    ; ebx = half_idx (0 or 1)
+    mov ecx, [g_ring_count]
+    test ecx, ecx
+    jz .ring_empty
+
+    ; take = min(HALF_BYTES, g_ring_count)
+    cmp ecx, HALF_BYTES
+    jbe .take_ok
+    mov ecx, HALF_BYTES
+.take_ok:
+    mov edx, ecx                    ; edx = total bytes to copy
+
+    ; edi = g_dma_virt + (half_idx * HALF_BYTES)
+    mov edi, [g_dma_virt]
+    test ebx, ebx
+    jz .dst_h0
+    add edi, HALF_BYTES
+.dst_h0:
+
+    ; First contiguous chunk from g_ring_tail to end of ring
+    mov eax, RING_SIZE
+    sub eax, [g_ring_tail]
+    cmp eax, edx
+    jbe .c1_ok
+    mov eax, edx
+.c1_ok:
+    mov esi, g_ring_buf
+    add esi, [g_ring_tail]
+    mov ecx, eax
+    cld
+    rep movsb
+
+    ; Second wrapped chunk from g_ring_buf[0] if needed
+    mov ecx, edx
+    sub ecx, eax
+    jz .no_wrap
+    mov esi, g_ring_buf
+    rep movsb
+.no_wrap:
+
+    ; Advance tail & decrement count
+    mov eax, [g_ring_tail]
+    add eax, edx
+    and eax, RING_MASK
+    mov [g_ring_tail], eax
+    sub [g_ring_count], edx
+
+    ; Pad tail of partial half with silence
+    mov ecx, HALF_BYTES
+    sub ecx, edx
+    jz .mark_data
+    mov al, 0x80                    ; 8-bit unsigned silence
+    cmp byte [g_is_16bit], 0
+    je .pad_go
+    xor al, al                      ; 16-bit signed silence
+.pad_go:
+    rep stosb
+
+.mark_data:
+    test ebx, ebx
+    jz .md0
+    mov byte [g_had_data1], 1
+    jmp .fill_done
+.md0:
+    mov byte [g_had_data0], 1
+    jmp .fill_done
+
+.ring_empty:
+    mov eax, ebx
+    call sb16_silence_half
+    test ebx, ebx
+    jz .ce0
+    mov byte [g_had_data1], 0
+    jmp .fill_done
+.ce0:
+    mov byte [g_had_data0], 0
+
+.fill_done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; ============================================================================
 ; int cdecl sb16_write_pcm(const uint8_t *src, uint32_t len, uint32_t fmt)
-; fmt: bits 0..15 = sampleRate (0 = keep current), bit16 = 16-bit, bit17 = stereo
-; Returns number of bytes copied into the DMA ring buffer.
+; Appends PCM into the 32 KB Ring 0 ring buffer and kicks DMA if stopped.
 ; ============================================================================
 sb16_write_pcm:
     push ebp
@@ -333,7 +463,7 @@ sb16_write_pcm:
     push edi
 
     mov esi, [ebp + 8]              ; src
-    mov ecx, [ebp + 12]             ; remaining bytes
+    mov ecx, [ebp + 12]             ; len
     mov eax, [ebp + 16]             ; fmt
 
     test esi, esi
@@ -388,93 +518,55 @@ sb16_write_pcm:
     mov [g_is_stereo], dl
 
 .fmt_ok:
-    ; If stopped, pre-silence both halves so short writes don't play garbage
-    cmp byte [g_playing], 0
-    jne .copy_init
-    xor eax, eax
-    call sb16_silence_half
-    mov eax, 1
-    call sb16_silence_half
-    mov byte [g_play_half], 0
-    mov byte [g_write_half], 0
-    mov byte [g_free_mask], 0x03
-    mov byte [g_had_data0], 0
-    mov byte [g_had_data1], 0
-    mov dword [g_write_off], 0
+    ; Compute available space in 32 KB ring buffer
+    mov ebx, RING_SIZE
+    sub ebx, [g_ring_count]
+    jz .copy_done                   ; ring full
+    cmp ebx, ecx
+    jbe .take_set
+    mov ebx, ecx                    ; ebx = total bytes to copy
+.take_set:
 
-.copy_init:
-    xor ebx, ebx                    ; ebx = total bytes written
-
-.copy_loop:
-    test ecx, ecx
-    jz .copy_done
-
-    ; Check if g_write_half is free to accept data
-    movzx edx, byte [g_write_half]
-    mov eax, 1
-    push ecx
-    mov cl, dl
-    shl eax, cl
-    pop ecx
-    test al, [g_free_mask]
-    jz .copy_done                   ; both halves full
-
-    ; edi = g_dma_virt + (half * 2048) + g_write_off
-    mov edi, [g_dma_virt]
-    test edx, edx
-    jz .h0_off
-    add edi, HALF_BYTES
-.h0_off:
-    add edi, [g_write_off]
-
-    ; take = min(ecx, HALF_BYTES - g_write_off)
-    mov eax, HALF_BYTES
-    sub eax, [g_write_off]
-    cmp eax, ecx
-    jbe .take_ok
-    mov eax, ecx
-.take_ok:
-    push ecx
-    push eax
+    ; First contiguous chunk from g_ring_head to end of ring
+    mov eax, RING_SIZE
+    sub eax, [g_ring_head]
+    cmp eax, ebx
+    jbe .w1_ok
+    mov eax, ebx
+.w1_ok:
+    mov edi, g_ring_buf
+    add edi, [g_ring_head]
     mov ecx, eax
     cld
     rep movsb
-    pop eax
-    pop ecx
 
-    ; Mark half as containing fresh audio
-    test edx, edx
-    jz .mark0
-    mov byte [g_had_data1], 1
-    jmp .mark_done
-.mark0:
-    mov byte [g_had_data0], 1
-.mark_done:
-    add ebx, eax
+    ; Second wrapped chunk at g_ring_buf[0] if needed
+    mov ecx, ebx
     sub ecx, eax
-    add [g_write_off], eax
+    jz .w_nowrap
+    mov edi, g_ring_buf
+    rep movsb
+.w_nowrap:
 
-    ; If half is full, clear its free bit and advance to other half
-    cmp dword [g_write_off], HALF_BYTES
-    jb .copy_loop
-
-    mov al, 1
-    push ecx
-    mov cl, dl
-    shl al, cl
-    pop ecx
-    not al
-    and [g_free_mask], al
-    xor dl, 1
-    mov [g_write_half], dl
-    mov dword [g_write_off], 0
-    jmp .copy_loop
+    ; Advance head & count
+    mov eax, [g_ring_head]
+    add eax, ebx
+    and eax, RING_MASK
+    mov [g_ring_head], eax
+    add [g_ring_count], ebx
 
 .copy_done:
-    test ebx, ebx
-    jz .restore_ret
+    ; If stopped and ring has audio, prime both DMA halves and start hardware
     cmp byte [g_playing], 0
     jne .restore_ret
+    cmp dword [g_ring_count], BUF_BYTES
+    jb .restore_ret
+
+    xor eax, eax
+    call sb16_fill_half_from_ring
+    mov eax, 1
+    call sb16_fill_half_from_ring
+    mov byte [g_play_half], 0
     call sb16_start_hw
 
 .restore_ret:
@@ -493,7 +585,6 @@ sb16_write_pcm:
 
 ; ============================================================================
 ; void sb16_start_hw(void) — caller holds IF=0
-; Programs 8237A auto-init DMA & SB16 DSP output.
 ; ============================================================================
 sb16_start_hw:
     push ebx
@@ -507,12 +598,12 @@ sb16_start_hw:
     movzx esi, byte [g_dma8]
     mov al, 0x04
     or al, byte [g_dma8]
-    out 0x0A, al                    ; mask channel
+    out 0x0A, al
     xor al, al
-    out 0x0C, al                    ; clear flip-flop
+    out 0x0C, al
     mov al, 0x58
     or al, byte [g_dma8]
-    out 0x0B, al                    ; single, auto-init, mem->dev
+    out 0x0B, al
 
     mov eax, [g_dma_phys]
     mov dx, [dma8_addr_tbl + esi * 2]
@@ -532,24 +623,24 @@ sb16_start_hw:
     out dx, al
 
     mov al, [g_dma8]
-    out 0x0A, al                    ; unmask channel
+    out 0x0A, al
     jmp .prog_dsp
 
 .dma_16:
     ; --- 16-bit ISA DMA (channels 5..7) ---
     movzx esi, byte [g_dma16]
-    sub esi, 4                      ; 1..3
+    sub esi, 4
     mov eax, esi
     or al, 0x04
-    out 0xD4, al                    ; mask channel
+    out 0xD4, al
     xor al, al
-    out 0xD8, al                    ; clear flip-flop
+    out 0xD8, al
     mov eax, esi
     or al, 0x58
-    out 0xD6, al                    ; single, auto-init, mem->dev
+    out 0xD6, al
 
     mov eax, [g_dma_phys]
-    shr eax, 1                      ; 16-bit word address
+    shr eax, 1
     mov dx, [dma16_addr_tbl + esi * 2]
     out dx, al
     mov al, ah
@@ -561,7 +652,6 @@ sb16_start_hw:
     mov dx, [dma16_page_tbl + esi * 2]
     out dx, al
 
-    ; Count in 16-bit words minus 1 (4096 B = 2048 words -> 2047)
     mov dx, [dma16_cnt_tbl + esi * 2]
     mov al, ((BUF_BYTES / 2) - 1) & 0xFF
     out dx, al
@@ -569,10 +659,9 @@ sb16_start_hw:
     out dx, al
 
     mov eax, esi
-    out 0xD4, al                    ; unmask channel
+    out 0xD4, al
 
 .prog_dsp:
-    ; Set output sample rate (command 0x41, hi, lo)
     mov bl, 0x41
     call dsp_write
     mov ax, [g_sample_rate]
@@ -585,7 +674,6 @@ sb16_start_hw:
     cmp byte [g_is_16bit], 0
     jne .dsp_16
 
-    ; 8-bit auto-init output (0xC6): unsigned mono (0x00) / stereo (0x20)
     mov bl, 0xC6
     call dsp_write
     xor bl, bl
@@ -601,7 +689,6 @@ sb16_start_hw:
     jmp .started
 
 .dsp_16:
-    ; 16-bit auto-init output (0xB6): signed mono (0x10) / stereo (0x30)
     mov bl, 0xB6
     call dsp_write
     mov bl, 0x10
@@ -639,9 +726,9 @@ sb16_stop_unlocked:
 
     cmp byte [g_is_16bit], 0
     jne .stop_16
-    mov bl, 0xD0                    ; pause 8-bit DMA
+    mov bl, 0xD0
     call dsp_write
-    mov bl, 0xDA                    ; exit 8-bit auto-init
+    mov bl, 0xDA
     call dsp_write
     mov al, 0x04
     or al, [g_dma8]
@@ -649,9 +736,9 @@ sb16_stop_unlocked:
     jmp .reset_state
 
 .stop_16:
-    mov bl, 0xD5                    ; pause 16-bit DMA
+    mov bl, 0xD5
     call dsp_write
-    mov bl, 0xD9                    ; exit 16-bit auto-init
+    mov bl, 0xD9
     call dsp_write
     mov al, [g_dma16]
     sub al, 4
@@ -661,16 +748,17 @@ sb16_stop_unlocked:
 .reset_state:
     mov byte [g_playing], 0
     mov byte [g_play_half], 0
-    mov byte [g_write_half], 0
-    mov byte [g_free_mask], 0x03
     mov byte [g_had_data0], 0
     mov byte [g_had_data1], 0
-    mov dword [g_write_off], 0
+    mov dword [g_ring_head], 0
+    mov dword [g_ring_tail], 0
+    mov dword [g_ring_count], 0
     pop ebx
     ret
 
 ; ============================================================================
 ; void cdecl sb16_irq(uint32_t irq)
+; Refills the just-completed DMA half directly from the 32 KB Ring 0 ring!
 ; ============================================================================
 sb16_irq:
     push ebp
@@ -679,7 +767,6 @@ sb16_irq:
     push esi
     push edi
 
-    ; Read Mixer 0x82 to identify & acknowledge 8-bit / 16-bit IRQ
     mov bl, 0x82
     call mixer_read
     mov cl, al
@@ -709,30 +796,11 @@ sb16_irq:
     xor eax, 1
     mov [g_play_half], al
 
-    ; Do not wipe half if producer is mid-way through a partial write into it
-    movzx edx, byte [g_write_half]
-    cmp edx, esi
-    jne .wipe_finished
-    cmp dword [g_write_off], 0
-    jne .skip_wipe
-
-.wipe_finished:
+    ; Refill finished half directly from 32 KB ring (or silence if drained)
     mov eax, esi
-    call sb16_silence_half
-    mov al, 1
-    mov ecx, esi
-    shl al, cl
-    or [g_free_mask], al
+    call sb16_fill_half_from_ring
 
-.skip_wipe:
-    ; Mark finished half consumed; auto-stop when both halves are silent
-    test esi, esi
-    jz .clr_hd0
-    mov byte [g_had_data1], 0
-    jmp .chk_idle
-.clr_hd0:
-    mov byte [g_had_data0], 0
-.chk_idle:
+    ; Auto-stop only after both DMA halves have drained to silence
     cmp byte [g_had_data0], 0
     jne .irq_exit
     cmp byte [g_had_data1], 0
@@ -748,21 +816,26 @@ sb16_irq:
 
 ; ============================================================================
 ; void cdecl sb16_fm_write(uint32_t reg, uint8_t val)
-; bit 8 of reg selects OPL3 Bank 1 (0x38A/0x38B).
+; Special reg 0x1FF: set SB16 hardware mixer volume (val = 0..31).
+; Otherwise: OPL2/OPL3 FM register write (bit 8 selects Bank 1 0x38A/0x38B).
 ; ============================================================================
 sb16_fm_write:
     push ebp
     mov ebp, esp
-    cmp byte [g_opl3_present], 0
-    je .fm_done
     mov eax, [ebp + 8]
     mov cl, [ebp + 12]
+    cmp eax, 0x1FF
+    jne .do_opl
+    call sb16_set_vol
+    jmp .fm_done
+.do_opl:
+    cmp byte [g_opl3_present], 0
+    je .fm_done
     call opl_write_raw
 .fm_done:
     pop ebp
     ret
 
-; Internal: eax = reg (0..0x1FF), cl = val
 opl_write_raw:
     mov dx, OPL_ADDR0
     test eax, 0x100
@@ -781,7 +854,7 @@ opl_write_raw:
     pop edx
     pop ecx
 
-    inc dx                          ; data port = addr + 1
+    inc dx
     mov al, cl
     out dx, al
     mov ecx, 35
@@ -794,7 +867,7 @@ opl_write_raw:
 
 ; ============================================================================
 ; uint32_t cdecl sb16_status(void)
-; bit0=present, bit1=playing, bit2=play_half, bit3=opl3, bit4=half_free
+; bit0=present, bit1=playing, bit2=play_half, bit3=opl3, bit4=ring_space_ready
 ; bits 8..15=IRQ, bits 16..23=DMA8, bits 24..31=DMA16
 ; ============================================================================
 sb16_status:
@@ -811,8 +884,10 @@ sb16_status:
     je .st_no_opl
     or eax, 0x08
 .st_no_opl:
-    cmp byte [g_free_mask], 0
-    je .st_full
+    mov ecx, RING_SIZE
+    sub ecx, [g_ring_count]
+    cmp ecx, HALF_BYTES
+    jb .st_full
     or eax, 0x10
 .st_full:
     movzx ecx, byte [g_irq]
@@ -837,10 +912,10 @@ sb16_silence_half:
     jz .s_h0
     add edi, HALF_BYTES
 .s_h0:
-    mov eax, 0x80808080             ; 8-bit unsigned silence
+    mov eax, 0x80808080
     cmp byte [g_is_16bit], 0
     je .s_fill
-    xor eax, eax                    ; 16-bit signed silence
+    xor eax, eax
 .s_fill:
     mov ecx, HALF_BYTES / 4
     cld
@@ -869,7 +944,7 @@ dsp_reset:
     in al, dx
     test al, 0x80
     jz .rst_next
-    sub dx, 4                       ; base + 0x0A
+    sub dx, 4
     in al, dx
     cmp al, 0xAA
     je .rst_ok
@@ -911,7 +986,7 @@ dsp_read:
     mov eax, -1
     ret
 .dr_get:
-    sub dx, 4                       ; base + 0x0A
+    sub dx, 4
     in al, dx
     movzx eax, al
     ret
@@ -964,10 +1039,12 @@ g_playing       equ data_end + 24   ; db
 g_is_16bit      equ data_end + 25   ; db
 g_is_stereo     equ data_end + 26   ; db
 g_play_half     equ data_end + 27   ; db
-g_write_half    equ data_end + 28   ; db
-g_free_mask     equ data_end + 29   ; db
-g_had_data0     equ data_end + 30   ; db
-g_had_data1     equ data_end + 31   ; db
-g_write_off     equ data_end + 32   ; dd
-g_audio_ops     equ data_end + 36   ; 36 B AudioOps
-BSS_SIZE        equ 72
+g_had_data0     equ data_end + 28   ; db
+g_had_data1     equ data_end + 29   ; db
+g_pad0          equ data_end + 30   ; dw
+g_ring_head     equ data_end + 32   ; dd
+g_ring_tail     equ data_end + 36   ; dd
+g_ring_count    equ data_end + 40   ; dd
+g_audio_ops     equ data_end + 44   ; 36 B AudioOps
+g_ring_buf      equ data_end + 80   ; 32768 B Ring 0 PCM ring buffer
+BSS_SIZE        equ 80 + RING_SIZE

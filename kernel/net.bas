@@ -913,7 +913,7 @@ End Sub
 ' Pass 3: Freestanding TCP State Machine & Concurrent Sockets (GARAGE:)
 ' ============================================================================
 #define TCP_MAX_SOCKETS   4
-#define TCP_RX_BUF_SIZE   2048
+#define TCP_RX_BUF_SIZE   16384
 #define TCP_TX_BUF_SIZE   1024
 #define TCP_EPHEMERAL_MIN 49152
 
@@ -1008,6 +1008,8 @@ Sub Tcp_ResetSlot(ByVal s As Integer)
     TcpSocks(s).TxLen      = 0
 End Sub
 
+Declare Function Tcp_RxFree(ByVal s As Integer) As UInteger
+
 Function Tcp_SendSegment(ByVal s As Integer, ByVal flags As UByte, ByVal dataPtr As UByte Ptr, ByVal dataLen As UInteger) As Integer
     If s < 0 Or s >= TCP_MAX_SOCKETS Or TcpSocks(s).InUse = 0 Then Return 0
     If dataLen > (NIC_MAX_FRAME - 54) Then Return 0
@@ -1021,7 +1023,9 @@ Function Tcp_SendSegment(ByVal s As Integer, ByVal flags As UByte, ByVal dataPtr
     Net_WriteBe32(@TcpSegBuf(8), TcpSocks(s).AckNum)
     TcpSegBuf(12) = &h50              ' Data offset = 5 words (20 bytes)
     TcpSegBuf(13) = flags
-    Net_WriteBe16(@TcpSegBuf(14), 4096) ' Advertised window
+    Dim winSize As UInteger = Tcp_RxFree(s)
+    If winSize > 65535 Then winSize = 65535
+    Net_WriteBe16(@TcpSegBuf(14), CUShort(winSize))
     Net_WriteBe16(@TcpSegBuf(16), 0)
     Net_WriteBe16(@TcpSegBuf(18), 0)
 
@@ -1053,16 +1057,17 @@ Sub Tcp_SendBareAck(ByVal srcIp As UInteger, ByVal srcPort As UShort, ByVal dstP
     Ip_SendPacket(srcIp, IP_PROTO_TCP, @TcpSegBuf(0), 20)
 End Sub
 
-Sub Tcp_RxPush(ByVal s As Integer, ByVal p As UByte Ptr, ByVal n As UInteger)
-    If n = 0 Then Exit Sub
+Function Tcp_RxPush(ByVal s As Integer, ByVal p As UByte Ptr, ByVal n As UInteger) As UInteger
+    Dim pushed As UInteger = 0
     For i As UInteger = 0 To n - 1
         Dim nxt As UInteger = (TcpSocks(s).RxHead + 1) Mod TCP_RX_BUF_SIZE
         If nxt = TcpSocks(s).RxTail Then Exit For
         TcpSocks(s).RxBuf(TcpSocks(s).RxHead) = p[i]
         TcpSocks(s).RxHead = nxt
+        pushed = pushed + 1
     Next
-End Sub
-
+    Return pushed
+End Function
 Function Tcp_RxCount(ByVal s As Integer) As UInteger
     If TcpSocks(s).RxHead >= TcpSocks(s).RxTail Then
         Return TcpSocks(s).RxHead - TcpSocks(s).RxTail
@@ -1070,6 +1075,12 @@ Function Tcp_RxCount(ByVal s As Integer) As UInteger
     Return (TCP_RX_BUF_SIZE - TcpSocks(s).RxTail) + TcpSocks(s).RxHead
 End Function
 
+
+Function Tcp_RxFree(ByVal s As Integer) As UInteger
+    Dim used As UInteger = Tcp_RxCount(s)
+    If used >= (TCP_RX_BUF_SIZE - 1) Then Return 0
+    Return (TCP_RX_BUF_SIZE - 1) - used
+End Function
 Function Tcp_Open(ByVal dstIp As UInteger, ByVal dstPort As UShort) As Integer
     If NicPresent = 0 Or dstIp = 0 Or dstPort = 0 Then Return -1
 
@@ -1174,7 +1185,7 @@ Function Tcp_Recv(ByVal s As Integer, ByVal dstBuf As UByte Ptr, ByVal maxLen As
     If maxLen = 0 Then Return 0
 
     Net_Poll()
-    Dim avail As UInteger = Tcp_RxCount(s)
+    Dim freeBefore As UInteger = Tcp_RxFree(s)
     Dim copied As UInteger = 0
     While copied < maxLen And TcpSocks(s).RxTail <> TcpSocks(s).RxHead
         dstBuf[copied] = TcpSocks(s).RxBuf(TcpSocks(s).RxTail)
@@ -1182,11 +1193,17 @@ Function Tcp_Recv(ByVal s As Integer, ByVal dstBuf As UByte Ptr, ByVal maxLen As
         copied = copied + 1
     Wend
 
-    If copied > 0 Then Return CInt(copied)
+    If copied > 0 Then
+        Dim freeAfter As UInteger = Tcp_RxFree(s)
+        If freeBefore < 2048 And freeAfter >= 2048 And TcpSocks(s).State = TCP_ST_ESTABLISHED Then
+            Tcp_SendSegment(s, TCP_FLG_ACK, 0, 0)
+        End If
+        Return CInt(copied)
+    End If
+
     If TcpSocks(s).State = TCP_ST_CLOSED Or TcpSocks(s).State = TCP_ST_TIME_WAIT Or TcpSocks(s).State = TCP_ST_CLOSE_WAIT Then Return -1
     Return 0
 End Function
-
 Function Tcp_Close(ByVal s As Integer) As Integer
     If s < 0 Or s >= TCP_MAX_SOCKETS Or TcpSocks(s).InUse = 0 Then Return -1
     If TcpSocks(s).State = TCP_ST_ESTABLISHED Then
@@ -1254,18 +1271,30 @@ Sub Tcp_HandlePacket(ByVal srcIp As UInteger, ByVal dstIp As UInteger, ByVal seg
             End If
 
             If payLen > 0 Then
-                Tcp_RxPush(s, payPtr, payLen)
-                TcpSocks(s).AckNum = rxSeq + payLen
+                Dim expected As UInteger = TcpSocks(s).AckNum
+                Dim segEnd As UInteger = rxSeq + payLen
+                Dim diffStart As Integer = CInt(rxSeq - expected)
+                Dim diffEnd As Integer = CInt(segEnd - expected)
+                If diffStart <= 0 And diffEnd > 0 Then
+                    Dim skip As UInteger = CUInt(-diffStart)
+                    Dim newLen As UInteger = payLen - skip
+                    Dim pushed As UInteger = Tcp_RxPush(s, payPtr + skip, newLen)
+                    TcpSocks(s).AckNum = expected + pushed
+                End If
                 Tcp_SendSegment(s, TCP_FLG_ACK, 0, 0)
             End If
 
             If (flags And TCP_FLG_FIN) <> 0 Then
-                TcpSocks(s).AckNum = TcpSocks(s).AckNum + 1
-                Tcp_SendSegment(s, TCP_FLG_ACK, 0, 0)
-                If TcpSocks(s).State = TCP_ST_ESTABLISHED Then
-                    TcpSocks(s).State = TCP_ST_CLOSE_WAIT
-                ElseIf TcpSocks(s).State = TCP_ST_FIN_WAIT_1 Or TcpSocks(s).State = TCP_ST_FIN_WAIT_2 Then
-                    Tcp_ResetSlot(s)
+                If (rxSeq + payLen) = TcpSocks(s).AckNum Then
+                    TcpSocks(s).AckNum = TcpSocks(s).AckNum + 1
+                    Tcp_SendSegment(s, TCP_FLG_ACK, 0, 0)
+                    If TcpSocks(s).State = TCP_ST_ESTABLISHED Then
+                        TcpSocks(s).State = TCP_ST_CLOSE_WAIT
+                    ElseIf TcpSocks(s).State = TCP_ST_FIN_WAIT_1 Or TcpSocks(s).State = TCP_ST_FIN_WAIT_2 Then
+                        Tcp_ResetSlot(s)
+                    End If
+                Else
+                    Tcp_SendSegment(s, TCP_FLG_ACK, 0, 0)
                 End If
             End If
             Exit Sub
