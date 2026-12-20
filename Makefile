@@ -14,6 +14,7 @@ KERNEL_OBJ = $(BUILD_DIR)/main.o
 KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 DISK_IMG   = $(BUILD_DIR)/home.img
 FLOPPY_IMG = $(BUILD_DIR)/home-floppy.img
+USB_IMG    = $(BUILD_DIR)/home-usb.img
 BLANK_HDD  = $(BUILD_DIR)/blank_c.img
 
 HXP_CRT_OBJ = $(BUILD_DIR)/hxp_crt.o
@@ -29,11 +30,13 @@ ALL_DRVS = $(patsubst drivers/%.asm,$(BUILD_DIR)/%.drv,$(DRV_SRCS))
 
 FBC_FLAGS = -arch 486 -O 1 -c
 
-.PHONY: all floppy clean run run-hires run-net run-net-ne2k run-floppy
+.PHONY: all floppy usb clean run run-hires run-net run-net-ne2k run-floppy run-usb
 
-all: $(DISK_IMG) $(FLOPPY_IMG)
+all: $(DISK_IMG) $(FLOPPY_IMG) $(USB_IMG)
 
 floppy: $(FLOPPY_IMG)
+
+usb: $(USB_IMG)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -66,6 +69,12 @@ $(BUILD_DIR)/%.hxp: apps/%.asm | $(BUILD_DIR)
 $(BUILD_DIR)/%.o: apps/%.bas | $(BUILD_DIR)
 	$(FBC) $(FBC_FLAGS) $< -o $@
 
+$(BUILD_DIR)/minimp3_wrap.o: apps/minimp3_wrap.c apps/minimp3.h | $(BUILD_DIR)
+	gcc -m32 -march=i486 -mno-sse -mno-mmx -ffreestanding -fno-pic -fno-stack-protector -fno-builtin -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -c $< -o $@
+
+$(BUILD_DIR)/play.hxp: $(HXP_CRT_OBJ) $(BUILD_DIR)/play.o $(BUILD_DIR)/minimp3_wrap.o apps/hxp.ld
+	$(LD) -m elf_i386 -T apps/hxp.ld $(HXP_CRT_OBJ) $(BUILD_DIR)/play.o $(BUILD_DIR)/minimp3_wrap.o -o $@
+
 $(BUILD_DIR)/%.hxp: $(HXP_CRT_OBJ) $(BUILD_DIR)/%.o apps/hxp.ld
 	$(LD) -m elf_i386 -T apps/hxp.ld $(HXP_CRT_OBJ) $(BUILD_DIR)/$*.o -o $@
 
@@ -77,6 +86,9 @@ $(DISK_IMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(ALL_HXPS) $(ALL_DRVS) t
 
 $(FLOPPY_IMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(ALL_HXPS) $(ALL_DRVS) tools/mkfloppy.py tools/mkhousefs.py
 	$(PY) tools/mkfloppy.py $(FLOPPY_IMG) $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(ALL_HXPS) $(ALL_DRVS)
+
+$(USB_IMG): $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(ALL_HXPS) $(ALL_DRVS) tools/mkusb.py tools/mkhousefs.py
+	$(PY) tools/mkusb.py $(USB_IMG) $(STAGE1_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(ALL_HXPS) $(ALL_DRVS)
 
 run: $(DISK_IMG)
 	$(QEMU) -cpu 486 -m 32 -nic none -no-reboot -display curses -drive format=raw,file=$(DISK_IMG),if=ide,index=0 -boot c
@@ -95,6 +107,9 @@ run-floppy: $(FLOPPY_IMG)
 	$(QEMU) -cpu 486 -m 32 -nic none -no-reboot -display curses \
 		-drive format=raw,file=$(FLOPPY_IMG),if=floppy \
 		-drive format=raw,file=$(BLANK_HDD),if=ide,index=0 -boot a
+
+run-usb: $(USB_IMG)
+	$(QEMU) -cpu 486 -m 32 -nic none -no-reboot -display curses -device qemu-xhci -drive if=none,id=u0,format=raw,file=$(USB_IMG) -device usb-storage,drive=u0 -boot c
 
 clean:
 	rm -rf $(BUILD_DIR)

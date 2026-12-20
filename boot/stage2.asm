@@ -30,6 +30,8 @@ stage2_start:
     jz .use_chs
 
     ; --- LBA Loader Path (INT 13h Extensions AH=0x42) ---
+    mov byte [use_lba], 1
+    mov word [dap_cnt], 1
     mov dword [dap_lba_lo], 9
     mov word  [dap_seg], 0x1000
     mov word  [sectors_left], 384
@@ -111,14 +113,12 @@ stage2_start:
     jmp .chs_loop
 
 .load_done:
-    ; 2B. If booted from floppy (DL < 0x80), preload LBA 0..455 (228 KB) to 0x00200000
-    cmp byte [boot_drive], 0x80
-    jae .skip_ramdisk
-    call preload_floppy_ramdisk
+    ; 2B. Auto-detect HOUSEFS1 RAM-disk at LBA 393 (floppy or USB-Live) & preload to 0x00200000
+    call preload_ramdisk
     xor ax, ax
     mov ds, ax
     mov es, ax
-    call enable_a20             ; AMI/486 BIOS INT 15h AH=0x87 disables A20 on exit
+    call enable_a20             ; BIOS INT 15h AH=0x87 can disable A20 on exit
 .skip_ramdisk:
     ; 3. Set standard 80x25 16-color VGA text mode & copy 8x16 ROM font to 0x6000
     mov ax, 0x0003
@@ -374,78 +374,170 @@ lba_to_chs:
 
 
 ; ============================================================================
-; preload_floppy_ramdisk: Copy floppy LBA 0..455 (228 KB) to phys 0x00200000
-; using 512-byte bounce buffer at 0x00009000 + BIOS INT 15h AH=0x87
+; preload_ramdisk: Probe LBA 393 for HOUSEFS1 (Floppy or USB-Live). If found,
+; compute total sectors (Floor 0 + Floor 1) and copy to physical 0x00200000.
+; Uses 16 KB (32-sector) LBA bursts when available, or 1-sector CHS fallback.
 ; ============================================================================
-preload_floppy_ramdisk:
-    mov word [lba_cur], 0
-    mov word [sectors_left], 1024
+preload_ramdisk:
+    ; Probe LBA 393 for Floor 0 superblock ("HOUSEFS1")
+    mov dword [rd_lba], 393
+    mov cx, 1
+    call rd_read_sectors
+    jc .rd_fail
+
+    mov ax, 0x0900
+    mov es, ax
+    cmp dword [es:0], 0x53554F48        ; "HOUS"
+    jne .rd_fail
+    cmp dword [es:4], 0x31534645        ; "EFS1"
+    jne .rd_fail
+
+    mov eax, [es:12]                    ; Floor 0 TotalSectors
+    add eax, 393                        ; Floor 1 StartLBA
+    mov [rd_total_secs], eax
+
+    ; Probe Floor 1 superblock right after Floor 0
+    mov [rd_lba], eax
+    mov cx, 1
+    call rd_read_sectors
+    jc .rd_have_total
+
+    mov ax, 0x0900
+    mov es, ax
+    cmp dword [es:0], 0x53554F48
+    jne .rd_have_total
+    cmp dword [es:4], 0x31534645
+    jne .rd_have_total
+    mov eax, [es:12]                    ; Floor 1 TotalSectors
+    add [rd_total_secs], eax
+
+.rd_have_total:
+    mov eax, [rd_total_secs]
+    cmp eax, 16384                      ; Cap at 8 MB (stays below 16 MB INT15 limit)
+    jbe .rd_cap_ok
+    mov eax, 16384
+    mov [rd_total_secs], eax
+.rd_cap_ok:
+    mov [rd_secs_left], eax
+    mov dword [rd_lba], 0
     mov dword [rd_dst_phys], 0x00200000
 
 .rd_loop:
-    cmp word [sectors_left], 0
-    je .rd_done
+    mov eax, [rd_secs_left]
+    test eax, eax
+    jz .rd_done
 
+    mov cx, 1
+    cmp byte [use_lba], 0
+    je .rd_chunk_ok
+    cmp eax, 32                         ; 32 sectors = 16 KB bounce at 0x9000..0xCFFF
+    jae .rd_use_32
+    mov cx, ax
+    jmp .rd_chunk_ok
+.rd_use_32:
+    mov cx, 32
+
+.rd_chunk_ok:
+    push cx
+    call rd_read_sectors
+    pop cx
+    jc .rd_fail
+
+    ; Patch 24-bit destination base in int15_gdt (entry 0x18)
+    mov eax, [rd_dst_phys]
+    mov word [int15_gdt + 0x1A], ax
+    shr eax, 16
+    mov byte [int15_gdt + 0x1C], al
+
+    push cx
+    shl cx, 8                           ; sectors * 256 = words to copy
+    xor ax, ax
+    mov es, ax
+    mov si, int15_gdt
+    mov ah, 0x87
+    int 0x15
+    pop cx
+    jc .rd_fail
+
+    movzx eax, cx
+    add [rd_lba], eax
+    sub [rd_secs_left], eax
+    shl eax, 9                          ; sectors * 512 bytes
+    add [rd_dst_phys], eax
+    jmp .rd_loop
+
+.rd_done:
+    xor ax, ax
+    mov es, ax
+    mov eax, [rd_total_secs]
+    mov dword [es:MEM_INFO_ADDR + 20], eax
+.rd_fail:
+    ret
+
+; Read CX sectors from [rd_lba] into 0x0900:0x0000 (CF=0 ok, CF=1 fail)
+rd_read_sectors:
     mov byte [retry_cnt], 3
-.rd_try:
+    cmp byte [use_lba], 0
+    je .rd_chs_try
+
+.rd_lba_try:
+    mov word [dap_cnt], cx
+    mov word [dap_seg], 0x0900
+    mov eax, [rd_lba]
+    mov [dap_lba_lo], eax
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    mov si, dap_packet
+    int 0x13
+    jnc .rd_io_ok
+    xor ah, ah
+    mov dl, [boot_drive]
+    int 0x13
+    dec byte [retry_cnt]
+    jnz .rd_lba_try
+    stc
+    ret
+
+.rd_chs_try:
+    mov ax, [rd_lba]
+    mov [lba_cur], ax
     call lba_to_chs
-    mov ax, 0x0900              ; Bounce buffer at 0x0900:0x0000 (phys 0x00009000)
+    mov ax, 0x0900
     mov es, ax
     xor bx, bx
     mov ah, 0x02
     mov al, 1
     mov dl, [boot_drive]
     int 0x13
-    jnc .rd_copy
-
+    jnc .rd_io_ok
     xor ah, ah
     mov dl, [boot_drive]
     int 0x13
     dec byte [retry_cnt]
-    jnz .rd_try
-    jmp .rd_fail
-
-.rd_copy:
-    ; Update destination 24-bit base in int15_gdt (entry 0x18)
-    mov eax, [rd_dst_phys]
-    mov word [int15_gdt + 0x1A], ax
-    shr eax, 16
-    mov byte [int15_gdt + 0x1C], al
-
-    xor ax, ax
-    mov es, ax
-    mov si, int15_gdt
-    mov cx, 256                 ; 256 words = 512 bytes
-    mov ah, 0x87
-    int 0x15
-    jc .rd_fail
-
-    add dword [rd_dst_phys], 512
-    inc word [lba_cur]
-    dec word [sectors_left]
-    jmp .rd_loop
-
-.rd_done:
-    xor ax, ax
-    mov es, ax
-    mov dword [es:MEM_INFO_ADDR + 20], 1024  ; BootMemInfo.RamdiskSecs = 456
-.rd_fail:
+    jnz .rd_chs_try
+    stc
     ret
 
-rd_dst_phys dd 0x00200000
+.rd_io_ok:
+    clc
+    ret
+
+rd_dst_phys   dd 0x00200000
+rd_lba        dd 0
+rd_total_secs dd 0
+rd_secs_left  dd 0
+use_lba       db 0
 
 align 8
 int15_gdt:
-    dq 0x0000000000000000       ; 0x00: Null
-    dq 0x0000000000000000       ; 0x08: Null
-    ; 0x10: Source = 0x00009000 (limit 0xFFFF, RW data)
+    dq 0x0000000000000000
+    dq 0x0000000000000000
     dw 0xFFFF, 0x9000
     db 0x00, 0x93, 0x00, 0x00
-    ; 0x18: Dest = 0x00200000 (patched per sector, limit 0xFFFF, RW data)
     dw 0xFFFF, 0x0000
     db 0x20, 0x93, 0x00, 0x00
-    dq 0x0000000000000000       ; 0x20: BIOS CS
-    dq 0x0000000000000000       ; 0x28: BIOS SS
+    dq 0x0000000000000000
+    dq 0x0000000000000000
 
 boot_drive   db 0
 retry_cnt    db 0
@@ -460,6 +552,7 @@ align 4
 dap_packet:
     db 0x10
     db 0x00
+dap_cnt:
     dw 1
     dw 0x0000
 dap_seg:

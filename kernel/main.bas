@@ -94,7 +94,7 @@
 #define MAX_IDE_DRIVES   4
 
 ' Loadable Ring 0 Driver (.DRV) ABI & Blueprint Manifest (home.md Section 5.2)
-#define DRV_MAX_MANIFEST 8
+#define DRV_MAX_MANIFEST 16
 #define DRV_API_VERSION  1
 #define DRV_ST_NONE      0
 #define DRV_ST_OK        1
@@ -104,11 +104,13 @@
 #define DRV_ST_NO_HW     5
 #define DRV_LOAD_BASE    &hD0000000
 #define DRV_LOAD_LIMIT   &hD0400000
+#define MMIO_VIRT_BASE   &hD0800000
+#define MMIO_VIRT_LIMIT  &hD1000000
 
 ' PCI Configuration Space (Mechanism #1) & NIC Bridge
 #define PCI_CONFIG_ADDR  &hCF8
 #define PCI_CONFIG_DATA  &hCFC
-#define PCI_MAX_DEVICES  16
+#define PCI_MAX_DEVICES  32
 #define NIC_MAX_FRAME    1518
 
 ' Special Keyboard Tokens (queued by IRQ1)
@@ -141,6 +143,8 @@
 #define PAGE_PRESENT       &h01
 #define PAGE_WRITABLE      &h02
 #define PAGE_USER          &h04
+#define PAGE_PWT           &h08
+#define PAGE_PCD           &h10
 
 ' User Virtual Address Layout (home.md Section 4)
 #define USER_LOAD_BASE     &h00400000
@@ -481,6 +485,7 @@ Type DrvKernelApi Field = 1
     InjectKey     As UInteger  ' +36
     RegisterAudio As UInteger  ' +40
     RegisterUsb   As UInteger  ' +44
+    MapMmio       As UInteger  ' +48
 End Type
 
 Type UsbOps Field = 1
@@ -701,6 +706,7 @@ Dim Shared VConMem(0 To MAX_TASKS - 1, 0 To 6143) As UShort
 Dim Shared DrvCount As Integer
 Dim Shared DrvList(0 To DRV_MAX_MANIFEST - 1) As DrvManifestEntry
 Dim Shared DrvLoadedPages As UInteger
+Dim Shared MmioNextVirt As UInteger
 
 ' PCI & Active NIC Bridge State (.bss)
 Dim Shared PciCount As Integer
@@ -2061,14 +2067,17 @@ Function Hfs_Fnv1a32(ByVal buf As UByte Ptr, ByVal byteLen As UInteger) As UInte
     Return h
 End Function
 
+Declare Function HouseFS_ReadFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal dstBuf As UByte Ptr) As Integer
+Declare Function HouseFS_WriteFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal srcBuf As UByte Ptr) As Integer
+
 Function HouseFS_BitmapCountUsed(ByVal floorIdx As Integer) As UInteger
     Dim used As UInteger = 0
-    Dim bmpLba As UInteger = Floors(floorIdx).StartLba + Floors(floorIdx).BitmapStartSector
+    Dim bmpRel As UInteger = Floors(floorIdx).BitmapStartSector
     Dim bmpSecs As UInteger = Floors(floorIdx).BitmapSectorCount
     Dim totalSecs As UInteger = Floors(floorIdx).TotalSectors
 
     For bs As UInteger = 0 To bmpSecs - 1
-        If Ata_ReadSectors(bmpLba + bs, 1, @SectorBuf(0)) = 0 Then Return used
+        If HouseFS_ReadFloorSec(floorIdx, bmpRel + bs, 1, @SectorBuf(0)) = 0 Then Return used
         Dim baseSec As UInteger = bs * 4096
         For bIdx As UInteger = 0 To 511
             Dim v As UByte = SectorBuf(bIdx)
@@ -2088,7 +2097,7 @@ End Function
 ' Allocates `neededSecs` contiguous free sectors from the Floor's bitmap. Returns 0 on failure.
 Function HouseFS_BitmapAlloc(ByVal floorIdx As Integer, ByVal neededSecs As UInteger) As UInteger
     If neededSecs = 0 Then Return 0
-    Dim bmpLba As UInteger = Floors(floorIdx).StartLba + Floors(floorIdx).BitmapStartSector
+    Dim bmpRel As UInteger = Floors(floorIdx).BitmapStartSector
     Dim bmpSecs As UInteger = Floors(floorIdx).BitmapSectorCount
     Dim totalSecs As UInteger = Floors(floorIdx).TotalSectors
 
@@ -2096,7 +2105,7 @@ Function HouseFS_BitmapAlloc(ByVal floorIdx As Integer, ByVal neededSecs As UInt
     Dim runLen As UInteger = 0
 
     For bs As UInteger = 0 To bmpSecs - 1
-        If Ata_ReadSectors(bmpLba + bs, 1, @SectorBuf(0)) = 0 Then Return 0
+        If HouseFS_ReadFloorSec(floorIdx, bmpRel + bs, 1, @SectorBuf(0)) = 0 Then Return 0
         Dim baseSec As UInteger = bs * 4096
         For bIdx As UInteger = 0 To 511
             Dim v As UByte = SectorBuf(bIdx)
@@ -2112,13 +2121,13 @@ Function HouseFS_BitmapAlloc(ByVal floorIdx As Integer, ByVal neededSecs As UInt
                         Dim endS As UInteger = runStart + neededSecs
                         While curS < endS
                             Dim targetBs As UInteger = curS \ 4096
-                            If Ata_ReadSectors(bmpLba + targetBs, 1, @SectorBuf(0)) = 0 Then Return 0
+                            If HouseFS_ReadFloorSec(floorIdx, bmpRel + targetBs, 1, @SectorBuf(0)) = 0 Then Return 0
                             While curS < endS And (curS \ 4096) = targetBs
                                 Dim offInSec As UInteger = curS Mod 4096
                                 SectorBuf(offInSec Shr 3) = SectorBuf(offInSec Shr 3) Or (CUByte(1) Shl (offInSec And 7))
                                 curS += 1
                             Wend
-                            If Ata_WriteSectors(bmpLba + targetBs, 1, @SectorBuf(0)) = 0 Then Return 0
+                            If HouseFS_WriteFloorSec(floorIdx, bmpRel + targetBs, 1, @SectorBuf(0)) = 0 Then Return 0
                         Wend
                         Floors(floorIdx).UsedSectors += neededSecs
                         Return runStart
@@ -2134,14 +2143,14 @@ End Function
 
 Sub HouseFS_BitmapFree(ByVal floorIdx As Integer, ByVal startSec As UInteger, ByVal secCount As UInteger)
     If secCount = 0 Or startSec < Floors(floorIdx).DataStartSector Then Exit Sub
-    Dim bmpLba As UInteger = Floors(floorIdx).StartLba + Floors(floorIdx).BitmapStartSector
+    Dim bmpRel As UInteger = Floors(floorIdx).BitmapStartSector
     Dim curS As UInteger = startSec
     Dim endS As UInteger = startSec + secCount
     If endS > Floors(floorIdx).TotalSectors Then endS = Floors(floorIdx).TotalSectors
 
     While curS < endS
         Dim targetBs As UInteger = curS \ 4096
-        If Ata_ReadSectors(bmpLba + targetBs, 1, @SectorBuf(0)) = 0 Then Exit Sub
+        If HouseFS_ReadFloorSec(floorIdx, bmpRel + targetBs, 1, @SectorBuf(0)) = 0 Then Exit Sub
         While curS < endS And (curS \ 4096) = targetBs
             Dim offInSec As UInteger = curS Mod 4096
             Dim mask As UByte = CUByte(1) Shl (offInSec And 7)
@@ -2151,7 +2160,7 @@ Sub HouseFS_BitmapFree(ByVal floorIdx As Integer, ByVal startSec As UInteger, By
             End If
             curS += 1
         Wend
-        Ata_WriteSectors(bmpLba + targetBs, 1, @SectorBuf(0))
+        HouseFS_WriteFloorSec(floorIdx, bmpRel + targetBs, 1, @SectorBuf(0))
     Wend
 End Sub
 
@@ -2211,9 +2220,13 @@ Function HouseFS_MountAll() As Integer
 
     FloppyFloor0 = 0
     If mountedCount = 0 And RamdiskSecs > FLOPPY_RD_F0_LBA Then
-        Dim rdLbas(0 To 1) As UInteger = { FLOPPY_RD_F0_LBA, FLOPPY_RD_F1_LBA }
+        Dim rdLbas(0 To 1) As UInteger = { FLOPPY_RD_F0_LBA, 0 }
         Dim rdTypes(0 To 1) As UByte   = { &h48, &h49 }
         For rf As Integer = 0 To 1
+            If rf = 1 Then
+                If Floors(0).Mounted = 0 Then Exit For
+                rdLbas(1) = FLOPPY_RD_F0_LBA + Floors(0).TotalSectors
+            End If
             If RamdiskSecs > rdLbas(rf) Then
                 Dim sbPtr As UByte Ptr = Cast(UByte Ptr, FLOPPY_RD_VIRT + (rdLbas(rf) * 512))
                 Dim sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, sbPtr)
@@ -2251,6 +2264,15 @@ Function HouseFS_ReadFloorSec(ByVal floorIdx As Integer, ByVal relSec As UIntege
     Return Ata_ReadSectors(Floors(floorIdx).StartLba + relSec, secCount, dstBuf)
 End Function
 
+Function HouseFS_WriteFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal srcBuf As UByte Ptr) As Integer
+    If FloppyFloor0 <> 0 And (floorIdx = 0 Or floorIdx = 1) Then
+        Dim dstAddr As UInteger = FLOPPY_RD_VIRT + ((Floors(floorIdx).StartLba + relSec) * 512)
+        MemCopyBytes(Cast(UByte Ptr, dstAddr), srcBuf, CUInt(secCount) * 512)
+        Return 1
+    End If
+    Return Ata_WriteSectors(Floors(floorIdx).StartLba + relSec, secCount, srcBuf)
+End Function
+
 Function HouseFS_LoadFloorDir(ByVal floorIdx As Integer) As Integer
     If floorIdx < 0 Or floorIdx >= NUM_FLOORS Then Return 0
     If Floors(floorIdx).Mounted = 0 Then Return 0
@@ -2268,14 +2290,14 @@ End Function
 Function HouseFS_SaveSuperblock(ByVal floorIdx As Integer) As Integer
     If floorIdx < 0 Or floorIdx >= NUM_FLOORS Then Return 0
     If Floors(floorIdx).Mounted = 0 Then Return 0
-    If Ata_ReadSectors(Floors(floorIdx).StartLba, 1, @SectorBuf(0)) = 0 Then Return 0
+    If HouseFS_ReadFloorSec(floorIdx, 0, 1, @SectorBuf(0)) = 0 Then Return 0
     Dim sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, @SectorBuf(0))
     sb->NextFreeSector = Floors(floorIdx).NextFreeSector
     If Floors(floorIdx).FsVersion >= 2 Then
         sb->DirChecksum = Floors(floorIdx).DirChecksum
         sb->SbChecksum  = Hfs_Fnv1a32(@SectorBuf(0), 60)
     End If
-    Return Ata_WriteSectors(Floors(floorIdx).StartLba, 1, @SectorBuf(0))
+    Return HouseFS_WriteFloorSec(floorIdx, 0, 1, @SectorBuf(0))
 End Function
 
 Function HouseFS_SaveFloorDir(ByVal floorIdx As Integer) As Integer
@@ -2283,7 +2305,7 @@ Function HouseFS_SaveFloorDir(ByVal floorIdx As Integer) As Integer
     If Floors(floorIdx).Mounted = 0 Then Return 0
     Dim dSecs As UInteger = Floors(floorIdx).DirSectorCount
     If dSecs = 0 Or dSecs > HFS_MAX_DIR_SECTORS Then Return 0
-    If Ata_WriteSectors(Floors(floorIdx).StartLba + Floors(floorIdx).DirStartSector, CUByte(dSecs), @DirBuf(0)) = 0 Then Return 0
+    If HouseFS_WriteFloorSec(floorIdx, Floors(floorIdx).DirStartSector, CUByte(dSecs), @DirBuf(0)) = 0 Then Return 0
 
     If Floors(floorIdx).FsVersion >= 2 Then
         Floors(floorIdx).DirChecksum = Hfs_Fnv1a32(@DirBuf(0), dSecs * 512)
@@ -2372,7 +2394,6 @@ Function HouseFS_WriteFile(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
     End If
 
     ' Step 2: Write full new payload to new sectors
-    Dim absLba As UInteger = Floors(floorIdx).StartLba + targetRelSec
     For s As UInteger = 0 To neededSecs - 1
         MemZero32(Cast(UInteger Ptr, @SectorBuf(0)), 128)
         Dim offset As UInteger = s * 512
@@ -2381,7 +2402,7 @@ Function HouseFS_WriteFile(ByVal roomId As Integer, ByVal fileName As UByte Ptr,
             If chunk > 512 Then chunk = 512
             MemCopyBytes(@SectorBuf(0), dataBuf + offset, chunk)
         End If
-        If Ata_WriteSectors(absLba + s, 1, @SectorBuf(0)) = 0 Then
+        If HouseFS_WriteFloorSec(floorIdx, targetRelSec + s, 1, @SectorBuf(0)) = 0 Then
             If Floors(floorIdx).FsVersion >= 2 Then HouseFS_BitmapFree(floorIdx, targetRelSec, neededSecs)
             Return 0
         End If
@@ -2530,11 +2551,11 @@ Function HouseFS_StreamGrow(ByVal h As Integer, ByVal neededSecs As UInteger) As
     Dim baseLba As UInteger = Floors(floorIdx).StartLba
 
     For s As UInteger = 0 To copySecs - 1
-        If Ata_ReadSectors(baseLba + oldStart + s, 1, @SectorBuf(0)) = 0 Then
+        If HouseFS_ReadFloorSec(floorIdx, oldStart + s, 1, @SectorBuf(0)) = 0 Then
             HouseFS_BitmapFree(floorIdx, newStart, newSecs)
             Return 0
         End If
-        If Ata_WriteSectors(baseLba + newStart + s, 1, @SectorBuf(0)) = 0 Then
+        If HouseFS_WriteFloorSec(floorIdx, newStart + s, 1, @SectorBuf(0)) = 0 Then
             HouseFS_BitmapFree(floorIdx, newStart, newSecs)
             Return 0
         End If
@@ -2555,7 +2576,6 @@ Function HouseFS_StreamOpen(ByVal roomId As Integer, ByVal fileName As UByte Ptr
     Dim floorIdx As Integer = Room_GetFloor(roomId)
     If floorIdx < 0 Or Floors(floorIdx).Mounted = 0 Then Return -1
     If mode = HFS_MODE_WRITE And (Room_GetPolicy(roomId) And RPOL_READONLY) <> 0 Then Return -1
-    If mode = HFS_MODE_WRITE And FloppyFloor0 <> 0 And (floorIdx = 0 Or floorIdx = 1) Then Return -1
 
     Dim slot As Integer = -1
     For i As Integer = 0 To HFS_MAX_OPEN_FILES - 1
@@ -2707,14 +2727,14 @@ Function HouseFS_StreamWrite(ByVal h As Integer, ByVal srcBuf As UByte Ptr, ByVa
 
         If inSec <> 0 Or chunk < 512 Then
             If (secOff * 512) < HfsHandles(h).FileSize Then
-                If Ata_ReadSectors(baseLba + HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
+                If HouseFS_ReadFloorSec(floorIdx, HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
             Else
                 MemZero32(Cast(UInteger Ptr, @SectorBuf(0)), 128)
             End If
         End If
 
         MemCopyBytes(@SectorBuf(inSec), srcBuf + done, chunk)
-        If Ata_WriteSectors(baseLba + HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
+        If HouseFS_WriteFloorSec(floorIdx, HfsHandles(h).StartSector + secOff, 1, @SectorBuf(0)) = 0 Then Return -1
 
         HfsHandles(h).Pos += chunk
         If HfsHandles(h).Pos > HfsHandles(h).FileSize Then
@@ -2885,6 +2905,25 @@ Sub DrvApi_FreeDmaPage cdecl (ByVal physAddr As UInteger)
     Pmm_FreeFrame(physAddr)
 End Sub
 
+Function DrvApi_MapMmio cdecl (ByVal physAddr As UInteger, ByVal pageCount As UInteger) As UInteger
+    If MmioNextVirt = 0 Then MmioNextVirt = MMIO_VIRT_BASE
+    If pageCount = 0 Or pageCount > 256 Then Return 0
+    Dim alignedPhys As UInteger = physAddr And &hFFFFF000
+    Dim pageOff     As UInteger = physAddr And &hFFF
+    Dim baseVirt    As UInteger = MmioNextVirt
+    Dim byteSpan    As UInteger = pageCount * PAGE_SIZE
+    If (baseVirt + byteSpan) < baseVirt Or (baseVirt + byteSpan) > MMIO_VIRT_LIMIT Then Return 0
+    For pg As UInteger = 0 To pageCount - 1
+        If Vmm_MapPage(KernelPdVirt, baseVirt + (pg * PAGE_SIZE), alignedPhys + (pg * PAGE_SIZE), PAGE_WRITABLE Or PAGE_PWT Or PAGE_PCD) = 0 Then
+            Return 0
+        End If
+    Next
+    MmioNextVirt = baseVirt + byteSpan
+    Vmm_SyncKernelPde(baseVirt)
+    If (baseVirt Shr 22) <> ((MmioNextVirt - 1) Shr 22) Then Vmm_SyncKernelPde(MmioNextVirt - 1)
+    Return baseVirt + pageOff
+End Function
+
 Function DrvApi_GetTicks cdecl () As UInteger
     Return SystemTicks
 End Function
@@ -2901,19 +2940,23 @@ End Function
 Function Nic_SendFrame(ByVal buf As UByte Ptr, ByVal length As UInteger) As Integer
     If NicPresent = 0 Or NicCur.SendFn = 0 Then Return -1
     If length < 14 Or length > NIC_MAX_FRAME Then Return -1
+    Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
     Dim fnSend As Function cdecl (ByVal b As UByte Ptr, ByVal l As UInteger) As Integer
     fnSend = Cast(Any Ptr, NicCur.SendFn)
     Dim res As Integer = fnSend(buf, length)
     If res >= 0 Then NicTxPackets += 1
+    Cpu_RestoreFlags(savedFlags)
     Return res
 End Function
 
 Function Nic_PollFrame(ByVal outBuf As UByte Ptr, ByVal maxLen As UInteger) As Integer
     If NicPresent = 0 Or NicCur.PollFn = 0 Then Return -1
+    Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
     Dim fnPoll As Function cdecl (ByVal b As UByte Ptr, ByVal m As UInteger) As Integer
     fnPoll = Cast(Any Ptr, NicCur.PollFn)
     Dim n As Integer = fnPoll(outBuf, maxLen)
     If n > 0 Then NicRxPackets += 1
+    Cpu_RestoreFlags(savedFlags)
     Return n
 End Function
 
@@ -3124,6 +3167,7 @@ Sub Blueprint_ValidateDriver(ByVal idx As Integer)
     KernelDrvApi.InjectKey     = Cast(UInteger, @DrvApi_InjectKey)
     KernelDrvApi.RegisterAudio = Cast(UInteger, @DrvApi_RegisterAudio)
     KernelDrvApi.RegisterUsb   = Cast(UInteger, @DrvApi_RegisterUsb)
+    KernelDrvApi.MapMmio       = Cast(UInteger, @DrvApi_MapMmio)
 
     ' Map & copy Ring 0 driver image into its requested virtual slot
     For pg As UInteger = 0 To pageCount - 1
@@ -5083,18 +5127,26 @@ End Function
 ' Milestone 4 Interactive Test Commands (Main> Task 0)
 ' ============================================================================
 Sub Cmd_Disk()
-    If AtaPresent = 0 Then
+    If AtaPresent = 0 And FloppyFloor0 = 0 Then
         VCon_PrintLine(0, @"ATA PIO Primary Master: NOT DETECTED")
         Exit Sub
     End If
 
-    VCon_Print(0, @"IDE/ATA PIO Master: ")
-    VCon_Print(0, Cast(ZString Ptr, @AtaModel(0)))
-    VCon_Print(0, @" | ")
-    VCon_PrintUInt(0, AtaTotalSectors \ 2)
-    VCon_Print(0, @" KB (")
-    VCon_PrintUInt(0, AtaTotalSectors)
-    VCon_PrintLine(0, @" sectors)")
+    If AtaPresent <> 0 Then
+        VCon_Print(0, @"IDE/ATA PIO Master: ")
+        VCon_Print(0, Cast(ZString Ptr, @AtaModel(0)))
+        VCon_Print(0, @" | ")
+        VCon_PrintUInt(0, AtaTotalSectors \ 2)
+        VCon_Print(0, @" KB (")
+        VCon_PrintUInt(0, AtaTotalSectors)
+        VCon_PrintLine(0, @" sectors)")
+    Else
+        VCon_Print(0, @"Live Boot RAM-Disk: ")
+        VCon_PrintUInt(0, RamdiskSecs \ 2)
+        VCon_Print(0, @" KB (")
+        VCon_PrintUInt(0, RamdiskSecs)
+        VCon_PrintLine(0, @" sectors)")
+    End If
 
     VCon_PrintLine(0, @"FLOOR  PART  START_LBA  SECTORS  SIZE_KB  USED_SEC  STATUS")
     For f As Integer = 0 To NUM_FLOORS - 1
@@ -5314,6 +5366,10 @@ Sub Cmd_Pci()
             VCon_PrintLine(0, @"Realtek RTL8029 (NE2K PCI)")
         ElseIf PciDevs(i).VendorId = &h8086 And PciDevs(i).DeviceId = &h100E Then
             VCon_PrintLine(0, @"Intel E1000 NIC")
+        ElseIf PciDevs(i).VendorId = &h8086 And (PciDevs(i).DeviceId = &h1502 Or PciDevs(i).DeviceId = &h1503 Or PciDevs(i).DeviceId = &h10D3) Then
+            VCon_PrintLine(0, @"Intel E1000E NIC")
+        ElseIf PciDevs(i).ClassCode = &h04 And PciDevs(i).SubClass = &h03 Then
+            VCon_PrintLine(0, @"Intel HD Audio")
         ElseIf PciDevs(i).ClassCode = &h02 Then
             VCon_PrintLine(0, @"Network Controller")
         ElseIf PciDevs(i).ClassCode = &h01 Then
@@ -5908,10 +5964,13 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     VCon_PrintUInt(0, CUInt(pciFound))
     VCon_PrintLine(0, @" device(s) discovered (use 'PCI' to inspect)")
 
-    ' Initialize IDE/ATA PIO, Scan GARAGE: Drives, Mount HouseFS & Read Blueprint
+    ' Initialize IDE/ATA PIO (if present), Mount HouseFS (IDE or Live RAM-Disk) & Read Blueprint
+    Dim ideCnt As Integer = 0
     If Ata_Init() <> 0 Then
-        Dim ideCnt As Integer = Ata_ScanAllDrives()
-        Dim mounted As Integer = HouseFS_MountAll()
+        ideCnt = Ata_ScanAllDrives()
+    End If
+    Dim mounted As Integer = HouseFS_MountAll()
+    If AtaPresent <> 0 Then
         VCon_Print(0, @"Storage: ")
         VCon_PrintUInt(0, CUInt(ideCnt))
         VCon_Print(0, @" IDE drive(s) | Primary ")
@@ -5919,23 +5978,31 @@ Sub kernel_main cdecl Alias "kernel_main" ()
         VCon_Print(0, @" KB | HouseFS: ")
         VCon_PrintUInt(0, CUInt(mounted))
         VCon_PrintLine(0, @"/4 Floors")
-        If mounted = 0 Then
-            VCon_PrintLine(0, @"Storage: [INFO] Primary drive is blank or unformatted (no HouseFS Floors).")
-        ElseIf Blueprint_Load() <> 0 Then
-            VCon_Print(0, @"Blueprint: ")
-            VCon_Print(0, Cast(ZString Ptr, @HouseName(0)))
-            VCon_Print(0, @" | Drivers: ")
-            VCon_PrintUInt(0, CUInt(DrvCount))
-            VCon_PrintLine(0, @" | PATIO/MAILBOX: OFF")
-        End If
-        If BpNetHasIp   <> 0 Then NetIp      = BpNetIp
-        If BpNetHasMask <> 0 Then NetMask    = BpNetMask
-        If BpNetHasGw   <> 0 Then NetGateway = BpNetGw
-        If BpNetHasDns  <> 0 Then NetDns     = BpNetDns
-        NetModeDhcp = BpNetModeDhcp
+    ElseIf FloppyFloor0 <> 0 Then
+        VCon_Print(0, @"Storage: Live RAM-Disk (")
+        VCon_PrintUInt(0, RamdiskSecs \ 2)
+        VCon_Print(0, @" KB) | HouseFS: ")
+        VCon_PrintUInt(0, CUInt(mounted))
+        VCon_PrintLine(0, @"/4 Floors")
     Else
-        VCon_PrintLine(0, @"Storage: [WARN] No IDE/ATA Primary Master detected.")
+        VCon_PrintLine(0, @"Storage: [WARN] No IDE/ATA Primary Master or RAM-Disk detected.")
     End If
+    If mounted = 0 Then
+        If AtaPresent <> 0 Then
+            VCon_PrintLine(0, @"Storage: [INFO] Primary drive is blank or unformatted (no HouseFS Floors).")
+        End If
+    ElseIf Blueprint_Load() <> 0 Then
+        VCon_Print(0, @"Blueprint: ")
+        VCon_Print(0, Cast(ZString Ptr, @HouseName(0)))
+        VCon_Print(0, @" | Drivers: ")
+        VCon_PrintUInt(0, CUInt(DrvCount))
+        VCon_PrintLine(0, @" | PATIO/MAILBOX: OFF")
+    End If
+    If BpNetHasIp   <> 0 Then NetIp      = BpNetIp
+    If BpNetHasMask <> 0 Then NetMask    = BpNetMask
+    If BpNetHasGw   <> 0 Then NetGateway = BpNetGw
+    If BpNetHasDns  <> 0 Then NetDns     = BpNetDns
+    NetModeDhcp = BpNetModeDhcp
 
     ' Flush stale PS/2 byte and initialize PS/2 Mouse (IRQ12)
     Dim discard As UByte = InB(KBD_DATA_PORT)
@@ -5963,7 +6030,11 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     ' Task 0 (MainShell) Resident Event Loop
     Do
         Sched_ReapDeadTasks()
-        If NicPresent <> 0 Then Net_Poll()
+        If NicPresent <> 0 Then
+            Dim netFlags As UInteger = Cpu_SaveFlagsCli()
+            Net_Poll()
+            Cpu_RestoreFlags(netFlags)
+        End If
         If UsbPresent <> 0 Then Usb_Poll()
         Dim keyByte As UByte = Kbd_Dequeue()
 
