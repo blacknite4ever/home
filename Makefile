@@ -13,7 +13,7 @@ ISR_OBJ    = $(BUILD_DIR)/isr.o
 KERNEL_OBJ = $(BUILD_DIR)/main.o
 KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 DISK_IMG   = $(BUILD_DIR)/home.img
-FLOPPY_IMG = $(BUILD_DIR)/home-floppy.img
+FLOPPY_IMG = $(BUILD_DIR)/home-disk1-install.img
 USB_IMG    = $(BUILD_DIR)/home-usb.img
 BLANK_HDD  = $(BUILD_DIR)/blank_c.img
 

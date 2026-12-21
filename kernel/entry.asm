@@ -77,6 +77,7 @@ global get_boot_kstack_top
 global get_kernel_end_phys
 global get_boot_pt_virt
 global bios_int10
+global bios_int13
 
 higher_half_entry:
     ; Load higher-half GDT (includes Ring 3 + TSS slot 0x28)
@@ -365,6 +366,277 @@ rm_thunk_start:
     dd 0x00000000
 rm_thunk_end:
 
+; ============================================================================
+; int bios_int13(Bios13Regs* regs)
+; Executes a 16-bit Real-Mode BIOS INT 0x13 call via low-RAM thunk at 0x7000.
+; Temporarily restores BIOS PIC vectors (0x08/0x70) + IRQ6 for floppy I/O.
+; Returns 0 if CF=0 (success), 1 if CF=1 (error).
+; ============================================================================
+RM_PIC_PHYS   equ 0x7320
+
+bios_int13:
+    pushfd
+    cli
+    pushad
+
+    mov esi, [esp + 40]             ; Bios13Regs* regs
+    mov [saved_regs_ptr], esi
+    mov [saved_esp], esp
+    sgdt [saved_gdtr]
+    sidt [saved_idtr]
+    mov eax, cr3
+    mov [saved_cr3], eax
+
+    ; Temporarily identity-map PDE 0 (0x00000000..0x003FFFFF)
+    mov eax, boot_page_dir - KERNEL_VIRT_BASE
+    mov cr3, eax
+    mov eax, boot_page_tables - KERNEL_VIRT_BASE
+    or  eax, 0x03
+    mov [boot_page_dir], eax
+    mov eax, cr3
+    mov cr3, eax
+
+    ; Copy Bios13Regs (28 bytes) to 0x7300
+    mov edi, RM_REGS_PHYS
+    mov ecx, 7
+    cld
+    rep movsd
+
+    ; Copy 32-bit/16-bit INT 13h thunk to physical 0x7000
+    mov esi, rm_thunk13_start
+    mov edi, RM_THUNK_PHYS
+    mov ecx, rm_thunk13_end - rm_thunk13_start
+    rep movsb
+
+    ; Build low-memory GDT at 0x7340 (Null, 0x08 Code32, 0x10 Data32)
+    mov edi, RM_GDT_PHYS
+    mov dword [edi + 0],  0
+    mov dword [edi + 4],  0
+    mov dword [edi + 8],  0x0000FFFF
+    mov dword [edi + 12], 0x00CF9A00
+    mov dword [edi + 16], 0x0000FFFF
+    mov dword [edi + 20], 0x00CF9200
+    mov word  [edi + 24], 23
+    mov dword [edi + 26], RM_GDT_PHYS
+
+    mov eax, RM_THUNK_PHYS
+    jmp eax
+
+.back_in_higher_half:
+    lgdt [saved_gdtr]
+    jmp dword 0x08:.hh13_cs_ok
+.hh13_cs_ok:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, [saved_esp]
+    lidt [saved_idtr]
+
+    ; Copy updated Bios13Regs back and latch Carry Flag
+    mov esi, RM_REGS_PHYS
+    mov edi, [saved_regs_ptr]
+    mov ecx, 7
+    cld
+    rep movsd
+    movzx eax, byte [RM_PIC_PHYS + 2]
+    mov [saved_int13_cf], eax
+
+    mov dword [boot_page_dir], 0
+    mov eax, [saved_cr3]
+    mov cr3, eax
+
+    popad
+    mov eax, [saved_int13_cf]
+    popfd
+    ret
+
+rm_thunk13_start:
+    [BITS 32]
+    mov eax, cr0
+    and eax, 0x7FFFFFFF
+    mov cr0, eax
+    xor eax, eax
+    mov cr3, eax
+
+    jmp dword 0x30:(RM_THUNK_PHYS + (.pm16 - rm_thunk13_start))
+
+.pm16:
+    [BITS 16]
+    mov ax, 0x38
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    mov eax, cr0
+    and al, 0xFE
+    mov cr0, eax
+
+    jmp word 0x0000:(RM_THUNK_PHYS + (.rm16 - rm_thunk13_start))
+
+.rm16:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov sp, 0x7C00
+
+    lidt [RM_THUNK_PHYS + (.rm_idtr - rm_thunk13_start)]
+
+    ; Save Home PIC masks, flush EOI, and remap PIC1->0x08, PIC2->0x70 with I/O waits
+    in al, 0x21
+    mov [RM_PIC_PHYS + 0], al
+    in al, 0xA1
+    mov [RM_PIC_PHYS + 1], al
+
+    mov al, 0x20
+    out 0xA0, al
+    out 0x80, al
+    out 0x20, al
+    out 0x80, al
+
+    mov al, 0x11
+    out 0x20, al
+    out 0x80, al
+    out 0xA0, al
+    out 0x80, al
+    mov al, 0x08
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x70
+    out 0xA1, al
+    out 0x80, al
+    mov al, 0x04
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x02
+    out 0xA1, al
+    out 0x80, al
+    mov al, 0x01
+    out 0x21, al
+    out 0x80, al
+    out 0xA1, al
+    out 0x80, al
+
+    ; Unmask ONLY IRQ0 (PIT) and IRQ6 (Floppy) — keep IRQ1 (KBD) masked!
+    mov al, 0xBA
+    out 0x21, al
+    out 0x80, al
+    mov al, 0xFF
+    out 0xA1, al
+    out 0x80, al
+
+    ; Load BIOS call registers from 0x7300
+    mov eax, [RM_REGS_PHYS + 0]
+    mov ebx, [RM_REGS_PHYS + 4]
+    mov ecx, [RM_REGS_PHYS + 8]
+    mov edx, [RM_REGS_PHYS + 12]
+    mov esi, [RM_REGS_PHYS + 16]
+    mov edi, [RM_REGS_PHYS + 20]
+    mov es,  [RM_REGS_PHYS + 24]
+    mov ds,  [RM_REGS_PHYS + 26]
+
+    sti
+    int 0x13
+    pushf
+    cli
+    pop bp
+
+    mov [ss:RM_REGS_PHYS + 0],  eax
+    mov [ss:RM_REGS_PHYS + 4],  ebx
+    mov [ss:RM_REGS_PHYS + 8],  ecx
+    mov [ss:RM_REGS_PHYS + 12], edx
+    mov [ss:RM_REGS_PHYS + 16], esi
+    mov [ss:RM_REGS_PHYS + 20], edi
+    mov [ss:RM_REGS_PHYS + 24], es
+    mov [ss:RM_REGS_PHYS + 26], ds
+    and bp, 1
+    mov ax, bp
+    mov [ss:RM_PIC_PHYS + 2], al
+
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+
+    ; Flush EOI and restore Home PIC vectors (0x20/0x28) + saved masks with I/O waits
+    mov al, 0x20
+    out 0xA0, al
+    out 0x80, al
+    out 0x20, al
+    out 0x80, al
+
+    mov al, 0x11
+    out 0x20, al
+    out 0x80, al
+    out 0xA0, al
+    out 0x80, al
+    mov al, 0x20
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x28
+    out 0xA1, al
+    out 0x80, al
+    mov al, 0x04
+    out 0x21, al
+    out 0x80, al
+    mov al, 0x02
+    out 0xA1, al
+    out 0x80, al
+    mov al, 0x01
+    out 0x21, al
+    out 0x80, al
+    out 0xA1, al
+    out 0x80, al
+
+    mov al, [RM_PIC_PHYS + 0]
+    out 0x21, al
+    out 0x80, al
+    mov al, [RM_PIC_PHYS + 1]
+    out 0xA1, al
+    out 0x80, al
+
+    ; Guarantee A20 stays enabled before returning to Protected Mode
+    in al, 0x92
+    or al, 2
+    and al, 0xFE
+    out 0x92, al
+
+    ; Re-enter 32-bit Protected Mode
+    lgdt [RM_GDT_PHYS + 24]
+    mov eax, cr0
+    or  al, 1
+    mov cr0, eax
+    jmp dword 0x08:(RM_THUNK_PHYS + (.pm32_ret - rm_thunk13_start))
+
+.pm32_ret:
+    [BITS 32]
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    mov eax, boot_page_dir - KERNEL_VIRT_BASE
+    mov cr3, eax
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+    mov eax, bios_int13.back_in_higher_half
+    jmp eax
+
+.rm_idtr:
+    dw 0x03FF
+    dd 0x00000000
+rm_thunk13_end:
+
+
 
 ; ============================================================================
 ; Higher-Half GDT (.data so TSS base can be written cleanly at runtime)
@@ -427,5 +699,6 @@ saved_cr3:      resd 1
 saved_regs_ptr: resd 1
 saved_gdtr:     resb 6
 saved_idtr:     resb 6
+saved_int13_cf: resd 1
 saved_pic1:     resb 1
 saved_pic2:     resb 1

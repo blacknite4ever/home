@@ -28,11 +28,11 @@ from mkhousefs import (
     write_bytes,
 )
 
-USB_SECTORS = 8192   # 4 MB
+USB_SECTORS = 65536  # 32 MB
 USB_F0_LBA  = 393
-USB_F0_SECS = 2048   # 1.0 MB
+USB_F0_SECS = 4096   # 2.0 MB
 USB_F1_LBA  = USB_F0_LBA + USB_F0_SECS
-USB_F1_SECS = USB_SECTORS - USB_F1_LBA  # 5,751 sectors (~2.8 MB)
+USB_F1_SECS = USB_SECTORS - USB_F1_LBA  # 61,047 sectors (~29.8 MB)
 
 
 def main():
@@ -110,7 +110,7 @@ def main():
         ROOM_DRAWER,
         "README.TXT",
         b"Welcome to Home USB-Live!\n"
-        b"All UTILITY: apps and DRAWER: drivers are loaded into a 4 MB RAM-disk.\n"
+        b"All UTILITY: apps and DRAWER: drivers are loaded into a 32 MB RAM-disk.\n"
         b"Edits to SHELF:/DRAWER: work in RAM during this session.\n",
         FLAG_NO_EXEC,
     )
@@ -152,7 +152,7 @@ def main():
         f.write(img)
 
     print(
-        f"Built {out_img}: 4 MB ({USB_SECTORS} sectors), "
+        f"Built {out_img}: 32 MB ({USB_SECTORS} sectors), "
         f"kernel={len(kernel)} B, apps={hxp_cnt}, drivers={drv_cnt}, "
         f"used={b0.next_free}/{USB_F0_SECS} (F0) + {b1.next_free}/{USB_F1_SECS} (F1) sec"
     )

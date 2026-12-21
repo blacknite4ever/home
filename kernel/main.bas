@@ -289,6 +289,7 @@ Type BootMemInfo Field = 1
     BootDrive   As UInteger
     ExtMemKb    As UInteger
     RamdiskSecs As UInteger
+    RamdiskBase As UInteger
 End Type
 
 Type HxpDriveInfo Field = 1
@@ -620,6 +621,7 @@ Dim Shared PmmMaxFrame As UInteger
 Dim Shared PmmMethod As UInteger
 Dim Shared BootDriveNum As UByte
 Dim Shared RamdiskSecs As UInteger
+Dim Shared RamdiskBasePhys As UInteger
 Dim Shared FloppyFloor0 As UByte
 Dim Shared KernelPdPhys As UInteger
 Dim Shared KernelPdVirt As UInteger Ptr
@@ -646,6 +648,7 @@ Dim Shared KbdShift As UByte
 Dim Shared KbdCtrl As UByte
 Dim Shared KbdAlt As UByte
 Dim Shared KbdCapsLock As UByte
+Dim Shared KbdNumLock As UByte
 Dim Shared KbdExtended As UByte
 
 ' PS/2 Mouse State (IRQ12)
@@ -659,6 +662,19 @@ Dim Shared MouseCellY   As Integer
 Dim Shared MouseDX      As Integer
 Dim Shared MouseDY      As Integer
 Dim Shared MouseButtons As UInteger
+Dim Shared MouseIrqCount As UInteger
+Dim Shared MouseLastRaw  As UByte
+Dim Shared MouseDbgCfg   As UByte
+Dim Shared MouseDbgF6    As UByte
+Dim Shared MouseDbgF4    As UByte
+
+' 82077AA Floppy Controller State (IRQ6)
+Dim Shared FdcIrqFlag      As UByte
+Dim Shared FdcInited       As UByte
+Dim Shared FdcMotorRunning As UByte
+Dim Shared FdcCurCyl       As Integer
+Dim Shared FdcMotorTimer   As UInteger
+
 
 ' 16550 UART COM1 State (IRQ4)
 Dim Shared SerialPresent As UByte
@@ -988,7 +1004,9 @@ Sub Pmm_Init()
     If info->Magic = BOOT_MEM_MAGIC Then
         PmmMethod    = info->Method
         BootDriveNum = CUByte(info->BootDrive And &hFF)
-        RamdiskSecs  = info->RamdiskSecs
+        RamdiskSecs     = info->RamdiskSecs
+        RamdiskBasePhys = info->RamdiskBase
+        If RamdiskBasePhys = 0 Then RamdiskBasePhys = FLOPPY_RD_PHYS
 
         If info->Method = 1 And info->EntryCount > 0 Then
             Dim ents As E820Entry Ptr = Cast(E820Entry Ptr, BOOT_E820_VIRT)
@@ -1049,8 +1067,9 @@ Sub Pmm_Init()
     Pmm_ReserveRegion(0, kEndFrames)
     Pmm_SetBit(KMAP_TEMP_FRAME)
     If RamdiskSecs > 0 Then
+        If RamdiskBasePhys = 0 Then RamdiskBasePhys = FLOPPY_RD_PHYS
         Dim rdFrames As UInteger = ((RamdiskSecs * 512) + 4095) Shr 12
-        Pmm_ReserveRegion(FLOPPY_RD_PHYS Shr 12, (FLOPPY_RD_PHYS Shr 12) + rdFrames)
+        Pmm_ReserveRegion(RamdiskBasePhys Shr 12, (RamdiskBasePhys Shr 12) + rdFrames)
     End If
 
     ' Count exact free frames
@@ -1318,6 +1337,8 @@ Declare Sub Gfx_RestoreConsole()
 Declare Function Gfx_SetMode(ByVal tid As Integer, ByVal reqMode As UInteger) As Integer
 Declare Function Gfx_Blit(ByVal tid As Integer, ByVal userSrc As UInteger, ByVal flags As UInteger, ByVal pdPhys As UInteger) As Integer
 Declare Function Gfx_SetPalette(ByVal tid As Integer, ByVal startIdx As UInteger, ByVal count As UInteger, ByVal userRgb As UInteger, ByVal pdPhys As UInteger) As Integer
+Declare Function Gfx_TaskHasMode(ByVal tid As Integer) As Integer
+Declare Sub Gfx_ReleaseTask(ByVal tid As Integer)
 
 Sub Vga_BlitTask(ByVal taskId As Integer)
     If taskId < 0 Or taskId >= MAX_TASKS Then Exit Sub
@@ -1340,14 +1361,14 @@ Sub Console_SwitchFocus(ByVal taskId As Integer)
     If taskId < 0 Or taskId >= MAX_TASKS Then Exit Sub
     If Tasks(taskId).State = TASK_UNUSED Or Tasks(taskId).State = TASK_DEAD Then Exit Sub
 
-    If GfxOwnerTask >= 0 And taskId <> GfxOwnerTask Then
+    If GfxActive <> 0 And Gfx_TaskHasMode(taskId) = 0 Then
         Gfx_SuspendForConsole()
     End If
 
     FocusedTask = taskId
     TaskMgrOpen = 0
 
-    If GfxOwnerTask = taskId And GfxMode <> 0 Then
+    If Gfx_TaskHasMode(taskId) <> 0 Then
         Gfx_ResumeForTask()
     Else
         Vga_BlitTask(FocusedTask)
@@ -1790,7 +1811,8 @@ Function Ata_WriteSectors(ByVal lba As UInteger, ByVal secCount As UByte, ByVal 
         Ata_Delay400ns()
     Next
 
-    ' Flush drive write cache so changes persist cleanly
+    ' Wait for PIO write completion before flushing drive write cache
+    Ata_WaitNotBusy()
     OutB(ATA_CMD, ATA_CMD_FLUSH)
     Ata_WaitNotBusy()
 
@@ -2067,6 +2089,7 @@ Function Hfs_Fnv1a32(ByVal buf As UByte Ptr, ByVal byteLen As UInteger) As UInte
     Return h
 End Function
 
+Declare Function Ramdisk_ReadSector(ByVal lba As UInteger, ByVal dstBuf As UByte Ptr) As Integer
 Declare Function HouseFS_ReadFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal dstBuf As UByte Ptr) As Integer
 Declare Function HouseFS_WriteFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal srcBuf As UByte Ptr) As Integer
 
@@ -2227,9 +2250,8 @@ Function HouseFS_MountAll() As Integer
                 If Floors(0).Mounted = 0 Then Exit For
                 rdLbas(1) = FLOPPY_RD_F0_LBA + Floors(0).TotalSectors
             End If
-            If RamdiskSecs > rdLbas(rf) Then
-                Dim sbPtr As UByte Ptr = Cast(UByte Ptr, FLOPPY_RD_VIRT + (rdLbas(rf) * 512))
-                Dim sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, sbPtr)
+            If RamdiskSecs > rdLbas(rf) And Ramdisk_ReadSector(rdLbas(rf), @SectorBuf(0)) <> 0 Then
+                Dim sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, @SectorBuf(0))
                 If sb->Magic(0) = 72 And sb->Magic(1) = 79 And sb->Magic(2) = 85 And sb->Magic(3) = 83 Then
                     Floors(rf).Mounted           = 1
                     Floors(rf).PartType          = rdTypes(rf)
@@ -2255,10 +2277,39 @@ Function HouseFS_MountAll() As Integer
     Return mountedCount
 End Function
 
+Function Ramdisk_ReadSector(ByVal lba As UInteger, ByVal dstBuf As UByte Ptr) As Integer
+    If lba >= RamdiskSecs Then Return 0
+    Dim physAddr As UInteger = RamdiskBasePhys + (lba * 512)
+    If physAddr < &h01FFF000 Then
+        MemCopyBytes(dstBuf, Cast(UByte Ptr, KERNEL_VIRT_BASE + physAddr), 512)
+    Else
+        Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
+        Dim tmp As UByte Ptr = Vmm_MapTemp(physAddr And &hFFFFF000)
+        MemCopyBytes(dstBuf, tmp + (physAddr And &hFFF), 512)
+        Cpu_RestoreFlags(savedFlags)
+    End If
+    Return 1
+End Function
+
+Function Ramdisk_WriteSector(ByVal lba As UInteger, ByVal srcBuf As UByte Ptr) As Integer
+    If lba >= RamdiskSecs Then Return 0
+    Dim physAddr As UInteger = RamdiskBasePhys + (lba * 512)
+    If physAddr < &h01FFF000 Then
+        MemCopyBytes(Cast(UByte Ptr, KERNEL_VIRT_BASE + physAddr), srcBuf, 512)
+    Else
+        Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
+        Dim tmp As UByte Ptr = Vmm_MapTemp(physAddr And &hFFFFF000)
+        MemCopyBytes(tmp + (physAddr And &hFFF), srcBuf, 512)
+        Cpu_RestoreFlags(savedFlags)
+    End If
+    Return 1
+End Function
+
 Function HouseFS_ReadFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal dstBuf As UByte Ptr) As Integer
     If FloppyFloor0 <> 0 And (floorIdx = 0 Or floorIdx = 1) Then
-        Dim srcAddr As UInteger = FLOPPY_RD_VIRT + ((Floors(floorIdx).StartLba + relSec) * 512)
-        MemCopyBytes(dstBuf, Cast(UByte Ptr, srcAddr), CUInt(secCount) * 512)
+        For s As UInteger = 0 To CUInt(secCount) - 1
+            If Ramdisk_ReadSector(Floors(floorIdx).StartLba + relSec + s, dstBuf + (s * 512)) = 0 Then Return 0
+        Next
         Return 1
     End If
     Return Ata_ReadSectors(Floors(floorIdx).StartLba + relSec, secCount, dstBuf)
@@ -2266,8 +2317,9 @@ End Function
 
 Function HouseFS_WriteFloorSec(ByVal floorIdx As Integer, ByVal relSec As UInteger, ByVal secCount As UByte, ByVal srcBuf As UByte Ptr) As Integer
     If FloppyFloor0 <> 0 And (floorIdx = 0 Or floorIdx = 1) Then
-        Dim dstAddr As UInteger = FLOPPY_RD_VIRT + ((Floors(floorIdx).StartLba + relSec) * 512)
-        MemCopyBytes(Cast(UByte Ptr, dstAddr), srcBuf, CUInt(secCount) * 512)
+        For s As UInteger = 0 To CUInt(secCount) - 1
+            If Ramdisk_WriteSector(Floors(floorIdx).StartLba + relSec + s, srcBuf + (s * 512)) = 0 Then Return 0
+        Next
         Return 1
     End If
     Return Ata_WriteSectors(Floors(floorIdx).StartLba + relSec, secCount, srcBuf)
@@ -3370,8 +3422,8 @@ Sub Sched_Init()
     ConActiveRow             = ACTIVE_ROW
     Tasks(0).Id              = 0
     Tasks(0).State           = TASK_RUNNING
-    Tasks(0).Priority        = PRI_HIGH
-    Tasks(0).SliceLeft       = PRI_HIGH * 2
+    Tasks(0).Priority        = PRI_LOW
+    Tasks(0).SliceLeft       = PRI_LOW * 2
     Tasks(0).IsUser          = 0
     Tasks(0).KernelStackTop  = get_boot_kstack_top()
     Tasks(0).StackPhys       = 0
@@ -3393,7 +3445,7 @@ Sub Sched_ReapDeadTasks()
     Cpu_DisableInterrupts()
     For i As Integer = 1 To MAX_TASKS - 1
         If Tasks(i).State = TASK_DEAD And i <> CurrentTask Then
-            If GfxOwnerTask = i Then Gfx_RestoreConsole()
+            Gfx_ReleaseTask(i)
             Tcp_ReleaseOwner(i)
             HouseFS_ReleaseOwner(i)
             If Tasks(i).IsUser <> 0 And Tasks(i).PdPhys <> 0 And Tasks(i).PdPhys <> KernelPdPhys Then
@@ -3715,7 +3767,7 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
     End If
 
     If taskId = CurrentTask Then
-        If GfxOwnerTask = taskId Then Gfx_RestoreConsole()
+        Gfx_ReleaseTask(taskId)
         Tasks(taskId).State = TASK_DEAD
         If FocusedTask = taskId Then
             FocusedTask = 0
@@ -3726,7 +3778,7 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
         Return 1
     End If
 
-    If GfxOwnerTask = taskId Then Gfx_RestoreConsole()
+    Gfx_ReleaseTask(taskId)
     HouseFS_ReleaseOwner(taskId)
     Tcp_ReleaseOwner(taskId)
     If Tasks(taskId).IsUser <> 0 And Tasks(taskId).PdPhys <> 0 And Tasks(taskId).PdPhys <> KernelPdPhys Then
@@ -3761,6 +3813,22 @@ Function Task_Kill(ByVal taskId As Integer) As Integer
     Return 1
 End Function
 
+Function Sched_HasOtherRunnable() As Integer
+    For i As Integer = 1 To MAX_TASKS - 1
+        If Tasks(i).State = TASK_READY Then Return 1
+    Next
+    Return 0
+End Function
+
+Sub Sched_Yield()
+    Asm
+        push eax
+        mov eax, 6
+        int &h80
+        pop eax
+    End Asm
+End Sub
+
 Function Sched_SwitchNext(ByVal currentEsp As UInteger, ByVal forceSwitch As Integer) As UInteger
     If SchedEnabled = 0 Then Return currentEsp
 
@@ -3791,7 +3859,7 @@ Function Sched_SwitchNext(ByVal currentEsp As UInteger, ByVal forceSwitch As Int
     CurrentTask = nextTask
     Tasks(CurrentTask).State = TASK_RUNNING
     Tasks(CurrentTask).SliceLeft = Tasks(CurrentTask).Priority * 2
-    If CurrentTask = 0 And FocusedTask > 0 Then Tasks(0).SliceLeft = 1
+    If CurrentTask = 0 And Sched_HasOtherRunnable() <> 0 Then Tasks(0).SliceLeft = 1
 
     ' Update TSS ESP0 for Ring 3 -> Ring 0 interrupt transitions & switch Page Directory
     tss_set_esp0(Tasks(CurrentTask).KernelStackTop)
@@ -3979,7 +4047,7 @@ End Sub
 Sub TaskMgr_HandleKey(ByVal keyByte As UByte)
     If keyByte = 27 Or keyByte = KEY_HOTKEY_TASKMGR Then
         TaskMgrOpen = 0
-        If GfxOwnerTask = FocusedTask And GfxMode <> 0 Then
+        If Gfx_TaskHasMode(FocusedTask) <> 0 Then
             Gfx_ResumeForTask()
         Else
             Vga_BlitTask(FocusedTask)
@@ -4130,6 +4198,8 @@ Sub Kbd_OnIrq()
             If code = &h53 Then Kbd_Enqueue(KEY_DELETE)
             If code = &h49 Then Kbd_Enqueue(KEY_PGUP)
             If code = &h51 Then Kbd_Enqueue(KEY_PGDN)
+            If code = &h35 Then Kbd_Enqueue(47)  ' Numpad /
+            If code = &h1C Then Kbd_Enqueue(10)  ' Numpad Enter
         End If
         Exit Sub
     End If
@@ -4153,6 +4223,11 @@ Sub Kbd_OnIrq()
 
     If code = &h3A Then
         KbdCapsLock = KbdCapsLock Xor 1
+        Exit Sub
+    End If
+
+    If code = &h45 Then
+        KbdNumLock = KbdNumLock Xor 1
         Exit Sub
     End If
 
@@ -4208,6 +4283,38 @@ Sub Kbd_OnIrq()
                 Kbd_Enqueue(baseChar)
             End If
         End If
+        Exit Sub
+    End If
+
+    ' Numpad cluster (0x47..0x53)
+    If code = &h4A Then
+        Kbd_Enqueue(45) ' Numpad -
+    ElseIf code = &h4E Then
+        Kbd_Enqueue(43) ' Numpad +
+    ElseIf code >= &h47 And code <= &h53 Then
+        If KbdNumLock <> 0 And KbdShift = 0 Then
+            If code = &h47 Then Kbd_Enqueue(55)      ' 7
+            If code = &h48 Then Kbd_Enqueue(56)      ' 8
+            If code = &h49 Then Kbd_Enqueue(57)      ' 9
+            If code = &h4B Then Kbd_Enqueue(52)      ' 4
+            If code = &h4C Then Kbd_Enqueue(53)      ' 5
+            If code = &h4D Then Kbd_Enqueue(54)      ' 6
+            If code = &h4F Then Kbd_Enqueue(49)      ' 1
+            If code = &h50 Then Kbd_Enqueue(50)      ' 2
+            If code = &h51 Then Kbd_Enqueue(51)      ' 3
+            If code = &h52 Then Kbd_Enqueue(48)      ' 0
+            If code = &h53 Then Kbd_Enqueue(46)      ' .
+        Else
+            If code = &h47 Then Kbd_Enqueue(KEY_HOME)
+            If code = &h48 Then Kbd_Enqueue(KEY_ARROW_UP)
+            If code = &h49 Then Kbd_Enqueue(KEY_PGUP)
+            If code = &h4B Then Kbd_Enqueue(KEY_ARROW_LEFT)
+            If code = &h4D Then Kbd_Enqueue(KEY_ARROW_RIGHT)
+            If code = &h4F Then Kbd_Enqueue(KEY_END)
+            If code = &h50 Then Kbd_Enqueue(KEY_ARROW_DOWN)
+            If code = &h51 Then Kbd_Enqueue(KEY_PGDN)
+            If code = &h53 Then Kbd_Enqueue(KEY_DELETE)
+        End If
     End If
 End Sub
 
@@ -4216,13 +4323,13 @@ End Sub
 ' PS/2 Auxiliary Mouse Driver (8042 Controller, IRQ12)
 ' ============================================================================
 Sub Mouse_WaitWrite()
-    For i As UInteger = 0 To 100000
+    For i As UInteger = 0 To 500000
         If (InB(&h64) And &h02) = 0 Then Exit Sub
     Next
 End Sub
 
 Sub Mouse_WaitRead()
-    For i As UInteger = 0 To 100000
+    For i As UInteger = 0 To 500000
         If (InB(&h64) And &h01) <> 0 Then Exit Sub
     Next
 End Sub
@@ -4239,6 +4346,22 @@ Function Mouse_Read() As UByte
     Return InB(KBD_DATA_PORT)
 End Function
 
+Sub Mouse_Flush()
+    For i As UInteger = 0 To 63
+        If (InB(&h64) And &h01) = 0 Then Exit Sub
+        Dim junk As UByte = InB(KBD_DATA_PORT)
+    Next
+End Sub
+
+Function Mouse_WaitAck() As Integer
+    For tries As Integer = 0 To 7
+        Mouse_WaitRead()
+        If (InB(&h64) And &h01) = 0 Then Return 0
+        If InB(KBD_DATA_PORT) = &hFA Then Return 1
+    Next
+    Return 0
+End Function
+
 Sub Mouse_Init()
     MouseCycle = 0
     If MousePresent = 0 Then
@@ -4251,31 +4374,36 @@ Sub Mouse_Init()
         MouseButtons = 0
     End If
 
-    ' Enable auxiliary PS/2 device
-    Mouse_WaitWrite()
-    OutB(&h64, &hA8)
+    ' Disable KBD/AUX briefly and drain stale 8042 bytes (fixes Synaptics / Legacy USB)
+    Mouse_WaitWrite() : OutB(&h64, &hAD)
+    Mouse_WaitWrite() : OutB(&h64, &hA7)
+    Mouse_Flush()
 
-    ' Enable IRQ12 in 8042 Controller Configuration Byte (bit 1)
-    Mouse_WaitWrite()
-    OutB(&h64, &h20)
+    ' Enable auxiliary PS/2 device & read/update 8042 config byte (IRQ1 + IRQ12)
+    Mouse_WaitWrite() : OutB(&h64, &hA8)
+    Mouse_WaitWrite() : OutB(&h64, &h20)
     Dim cfg As UByte = Mouse_Read()
-    cfg = (cfg Or &h02) And (Not &h20)
-    Mouse_WaitWrite()
-    OutB(&h64, &h60)
-    Mouse_WaitWrite()
-    OutB(KBD_DATA_PORT, cfg)
+    cfg = (cfg Or &h03) And (Not &h30)
+    MouseDbgCfg = cfg
+    Mouse_WaitWrite() : OutB(&h64, &h60)
+    Mouse_WaitWrite() : OutB(KBD_DATA_PORT, cfg)
+    Mouse_WaitWrite() : OutB(&h64, &hAE)
+    Mouse_Flush()
 
-    ' Use defaults & enable data reporting
+    ' Use defaults & enable data reporting (always attempt 0xF4 even if 0xF6 fails)
     Mouse_Write(&hF6)
-    If Mouse_Read() <> &hFA Then Exit Sub
+    MouseDbgF6 = Mouse_Read()
+    Mouse_Flush()
     Mouse_Write(&hF4)
-    If Mouse_Read() <> &hFA Then Exit Sub
-
-    MousePresent = 1
+    MouseDbgF4 = Mouse_Read()
+    If MouseDbgF4 = &hFA Or MouseDbgF6 = &hFA Then MousePresent = 1
 End Sub
 
 Sub Mouse_OnIrq()
     Dim b As UByte = InB(KBD_DATA_PORT)
+    MouseIrqCount += 1
+    MouseLastRaw = b
+    MousePresent = 1
     If MouseCycle = 0 Then
         If (b And &h08) = 0 Then Exit Sub ' sync bit must be 1 on byte 0
         MousePkt(0) = b
@@ -4399,7 +4527,7 @@ Function isr_handler cdecl Alias "isr_handler" (ByVal frame As InterruptFrame Pt
     ' If exception came from Ring 3 user space, isolate & terminate offending task!
     If (frame->cs And 3) = 3 And CurrentTask > 0 Then
         Dim badId As Integer = CurrentTask
-        If GfxOwnerTask = badId Then Gfx_RestoreConsole()
+        Gfx_ReleaseTask(badId)
         Tasks(badId).State = TASK_DEAD
         TaskMgrDirty = 1
 
@@ -4456,11 +4584,20 @@ Function irq_handler cdecl Alias "irq_handler" (ByVal frame As InterruptFrame Pt
 
     If irqNum = 0 Then
         SystemTicks += 1
+        If FdcMotorTimer > 0 Then
+            FdcMotorTimer -= 1
+            If FdcMotorTimer = 0 And FdcMotorRunning <> 0 Then
+                OutB(&h3F2, &h0C)
+                FdcMotorRunning = 0
+            End If
+        End If
         OutB(PIC1_CMD, PIC_EOI)
         nextEsp = Sched_SwitchNext(nextEsp, 0)
         Return nextEsp
     ElseIf irqNum = 1 Then
         Kbd_OnIrq()
+    ElseIf irqNum = 6 Then
+        FdcIrqFlag = 1
     ElseIf irqNum = 12 Then
         Mouse_OnIrq()
     ElseIf irqNum < 16 AndAlso DrvIrqHandlers(irqNum) <> 0 Then
@@ -4480,6 +4617,198 @@ End Function
 
 #Include Once "net.bas"
 
+' ============================================================================
+' Native 32-Bit Protected-Mode 82077AA Floppy Controller (0x3F0) + ISA DMA Ch2
+' Used by SYS_DISK_READ_SEC slot 0xFE for live Disk 2 floppy swap
+' ============================================================================
+
+Function Fdc_WaitIrq(ByVal timeoutTicks As UInteger) As Integer
+    Dim startT As UInteger = SystemTicks
+    While FdcIrqFlag = 0
+        If (SystemTicks - startT) >= timeoutTicks Then Return 0
+        Asm
+            hlt
+        End Asm
+    Wend
+    FdcIrqFlag = 0
+    Return 1
+End Function
+
+Function Fdc_SendByte(ByVal b As UByte) As Integer
+    For tries As UInteger = 0 To 200000
+        If (InB(&h3F4) And &hC0) = &h80 Then
+            OutB(&h3F5, b)
+            Return 1
+        End If
+    Next
+    Return 0
+End Function
+
+Function Fdc_ReadByte(ByRef dstByte As UByte) As Integer
+    For tries As UInteger = 0 To 200000
+        If (InB(&h3F4) And &hC0) = &hC0 Then
+            dstByte = InB(&h3F5)
+            Return 1
+        End If
+    Next
+    Return 0
+End Function
+
+Sub Fdc_SenseInt(ByRef st0 As UByte, ByRef pcn As UByte)
+    Fdc_SendByte(&h08)
+    Fdc_ReadByte(st0)
+    Fdc_ReadByte(pcn)
+End Sub
+
+Sub Fdc_MotorOn()
+    FdcMotorTimer = 300
+    If FdcMotorRunning = 0 Then
+        OutB(&h3F2, &h1C)
+        FdcMotorRunning = 1
+        Dim t0 As UInteger = SystemTicks
+        While (SystemTicks - t0) < 40
+            Asm
+                hlt
+            End Asm
+        Wend
+    End If
+End Sub
+
+Function Fdc_Seek(ByVal cyl As UInteger, ByVal head As UInteger) As Integer
+    FdcIrqFlag = 0
+    If Fdc_SendByte(&h0F) = 0 Then Return 0
+    If Fdc_SendByte(CUByte((head Shl 2) And &h04)) = 0 Then Return 0
+    If Fdc_SendByte(CUByte(cyl And &hFF)) = 0 Then Return 0
+    If Fdc_WaitIrq(150) = 0 Then Return 0
+    Dim st0 As UByte, pcn As UByte
+    Fdc_SenseInt(st0, pcn)
+    If (st0 And &hC0) <> 0 Then Return 0
+    FdcCurCyl = CInt(pcn)
+    Return 1
+End Function
+
+Function Fdc_Reset() As Integer
+    ' Unmask IRQ6 on PIC1 (bit 6 = 0)
+    OutB(PIC1_DATA, InB(PIC1_DATA) And &hBF)
+    FdcIrqFlag = 0
+    OutB(&h3F2, &h00)
+    Dim t0 As UInteger = SystemTicks
+    While (SystemTicks - t0) < 2
+        Asm
+            hlt
+        End Asm
+    Wend
+    OutB(&h3F7, &h00)   ' 500 kbps (1.44 MB HD floppy)
+    OutB(&h3F2, &h1C)   ' Motor A ON | DMA/IRQ | Enable | Drive 0
+    FdcMotorRunning = 1
+    FdcMotorTimer = 300
+    If Fdc_WaitIrq(150) = 0 Then Return 0
+
+    Dim st0 As UByte, pcn As UByte
+    For i As Integer = 0 To 3
+        Fdc_SenseInt(st0, pcn)
+    Next
+
+    ' Specify: SRT=3ms, HUT=240ms (0xDF), HLT=4ms, DMA enabled (0x02)
+    Fdc_SendByte(&h03)
+    Fdc_SendByte(&hDF)
+    Fdc_SendByte(&h02)
+
+    ' Recalibrate Drive 0 to Track 0
+    FdcIrqFlag = 0
+    Fdc_SendByte(&h07)
+    Fdc_SendByte(&h00)
+    If Fdc_WaitIrq(200) = 0 Then Return 0
+    Fdc_SenseInt(st0, pcn)
+    FdcCurCyl = 0
+    FdcInited = 1
+    Return 1
+End Function
+
+Sub Fdc_SetupDmaRead()
+    ' Program ISA DMA Channel 2 for 512-byte write-to-RAM at phys 0x00007400
+    OutB(&h0A, &h06)    ' Mask channel 2
+    OutB(&h0C, &hFF)    ' Reset master flip-flop
+    OutB(&h04, &h00)    ' Phys addr low  (0x00)
+    OutB(&h04, &h74)    ' Phys addr high (0x74 -> 0x7400)
+    OutB(&h0C, &hFF)    ' Reset master flip-flop
+    OutB(&h05, &hFF)    ' Count low  (511 = 0x01FF)
+    OutB(&h05, &h01)    ' Count high
+    OutB(&h81, &h00)    ' External page register for Ch 2 (0x00)
+    OutB(&h0B, &h46)    ' Single | Inc | Write-to-mem | Channel 2
+    OutB(&h0A, &h02)    ' Unmask channel 2
+End Sub
+
+Function Floppy_ReadSectorBios(ByVal lba As UInteger, ByVal dstBuf As UByte Ptr) As Integer
+    If lba >= 2880 Then Return 0
+    Dim track As UInteger = lba \ 18
+    Dim sec   As UInteger = (lba Mod 18) + 1
+    Dim head  As UInteger = track And 1
+    Dim cyl   As UInteger = track Shr 1
+
+    ' Save EFLAGS and enable interrupts for IRQ0/IRQ6 during floppy wait
+    Dim savedFlags As UInteger = 0
+    Asm
+        pushfd
+        pop eax
+        mov [savedFlags], eax
+        sti
+    End Asm
+
+    Dim ok As Integer = 0
+    For attempt As Integer = 0 To 3
+        If FdcInited = 0 Then
+            If Fdc_Reset() = 0 Then Continue For
+        End If
+        Fdc_MotorOn()
+
+        ' Clear hardware disk-change latch after floppy swap by stepping 1 -> 0
+        If (InB(&h3F7) And &h80) <> 0 Then
+            Fdc_Seek(1, 0)
+            Fdc_Seek(0, 0)
+        End If
+
+        If FdcCurCyl <> CInt(cyl) Then
+            If Fdc_Seek(cyl, head) = 0 Then
+                FdcInited = 0
+                Continue For
+            End If
+        End If
+
+        Fdc_SetupDmaRead()
+        FdcIrqFlag = 0
+        Fdc_SendByte(&h46)                      ' MFM Read Data (1 sector)
+        Fdc_SendByte(CUByte((head Shl 2) And &h04))
+        Fdc_SendByte(CUByte(cyl And &hFF))
+        Fdc_SendByte(CUByte(head And 1))
+        Fdc_SendByte(CUByte(sec And &hFF))
+        Fdc_SendByte(2)                         ' 512 bytes/sector
+        Fdc_SendByte(18)                        ' EOT (18 sectors/track)
+        Fdc_SendByte(&h1B)                      ' GAP3 (3.5" 1.44 MB)
+        Fdc_SendByte(&hFF)                      ' DTL
+
+        If Fdc_WaitIrq(200) <> 0 Then
+            Dim st0 As UByte, st1 As UByte, st2 As UByte
+            Dim rc As UByte, rh As UByte, rr As UByte, rn As UByte
+            Fdc_ReadByte(st0) : Fdc_ReadByte(st1) : Fdc_ReadByte(st2)
+            Fdc_ReadByte(rc)  : Fdc_ReadByte(rh)  : Fdc_ReadByte(rr) : Fdc_ReadByte(rn)
+            If (st0 And &hC0) = 0 And st1 = 0 And st2 = 0 Then
+                MemCopyBytes(dstBuf, Cast(UByte Ptr, &hC0007400), 512)
+                ok = 1
+                Exit For
+            End If
+        End If
+        FdcInited = 0
+    Next
+
+    Asm
+        mov eax, [savedFlags]
+        push eax
+        popfd
+    End Asm
+    Return ok
+End Function
+
 Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As InterruptFrame Ptr) As UInteger
     Dim sysNum As UInteger = frame->eax
     Dim tid As Integer = CurrentTask
@@ -4487,7 +4816,7 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
 
     If sysNum = SYS_EXIT Then
         If tid > 0 Then
-            If GfxOwnerTask = tid Then Gfx_RestoreConsole()
+            Gfx_ReleaseTask(tid)
             Tasks(tid).State = TASK_DEAD
             TaskMgrDirty = 1
             If FocusedTask = tid Then
@@ -4777,9 +5106,13 @@ Function syscall_handler cdecl Alias "syscall_handler" (ByVal frame As Interrupt
         Dim dstPtr As UInteger = frame->edx
         frame->eax = &hFFFFFFFF
         If ValidateUserRange(pdPhys, dstPtr, 512, 1) <> 0 Then
-            If slot = &hFF Then
-                If lba < RamdiskSecs Then
-                    If CopyToUser(dstPtr, Cast(UByte Ptr, FLOPPY_RD_VIRT + (lba * 512)), 512, pdPhys) <> 0 Then
+            If slot = &hFE Then
+                If Floppy_ReadSectorBios(lba, @SectorBuf(0)) <> 0 Then
+                    If CopyToUser(dstPtr, @SectorBuf(0), 512, pdPhys) <> 0 Then frame->eax = 0
+                End If
+            ElseIf slot = &hFF Then
+                If Ramdisk_ReadSector(lba, @SectorBuf(0)) <> 0 Then
+                    If CopyToUser(dstPtr, @SectorBuf(0), 512, pdPhys) <> 0 Then
                         frame->eax = 0
                     End If
                 End If
@@ -5293,6 +5626,20 @@ Sub Cmd_Drivers()
     If PatioEnabled <> 0 Then VCon_Print(0, @"ON") Else VCon_Print(0, @"OFF")
     VCon_Print(0, @" | MAILBOX=")
     If MailboxEnabled <> 0 Then VCon_PrintLine(0, @"ON") Else VCon_PrintLine(0, @"OFF")
+
+    VCon_Print(0, @"  PS/2 Mouse: present=")
+    VCon_PrintUInt(0, CUInt(MousePresent))
+    VCon_Print(0, @" | irq12=")
+    VCon_PrintUInt(0, MouseIrqCount)
+    VCon_Print(0, @" | cfg=0x")
+    VCon_PrintHexByte(0, MouseDbgCfg)
+    VCon_Print(0, @" | f6=0x")
+    VCon_PrintHexByte(0, MouseDbgF6)
+    VCon_Print(0, @" | f4=0x")
+    VCon_PrintHexByte(0, MouseDbgF4)
+    VCon_Print(0, @" | last=0x")
+    VCon_PrintHexByte(0, MouseLastRaw)
+    VCon_NewLine(0)
 
     If DrvCount = 0 Then
         VCon_PrintLine(0, @"  Allow-Listed .DRV Modules: (none configured)")
@@ -5936,6 +6283,263 @@ End Sub
 ' ============================================================================
 ' Milestone 5 Modular Subsystems (TeleBASIC Shell + Full-Screen Text Editor)
 ' ============================================================================
+' ============================================================================
+' System Power Control (ACPI S5 Probe, Emulator Power-Off & Hardware Reset)
+' ============================================================================
+Sub Acpi_ReadBytes(ByVal physAddr As UInteger, ByVal dst As UByte Ptr, ByVal length As UInteger)
+    Dim done As UInteger = 0
+    While done < length
+        Dim curPhys As UInteger = physAddr + done
+        Dim pageBase As UInteger = curPhys And &hFFFFF000
+        Dim pageOff  As UInteger = curPhys And &hFFF
+        Dim chunk    As UInteger = PAGE_SIZE - pageOff
+        If chunk > (length - done) Then chunk = length - done
+
+        If pageBase < &h01FFF000 Then
+            MemCopyBytes(dst + done, Cast(UByte Ptr, KERNEL_VIRT_BASE + curPhys), chunk)
+        Else
+            Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
+            Dim tmp As UByte Ptr = Vmm_MapTemp(pageBase)
+            MemCopyBytes(dst + done, tmp + pageOff, chunk)
+            Cpu_RestoreFlags(savedFlags)
+        End If
+        done += chunk
+    Wend
+End Sub
+
+Function Acpi_CheckSum20(ByVal p As UByte Ptr) As Integer
+    Dim sum As UInteger = 0
+    For i As Integer = 0 To 19
+        sum += CUInt(p[i])
+    Next
+    If (sum And &hFF) = 0 Then Return 1
+    Return 0
+End Function
+
+Function Acpi_ScanRsdpRange(ByVal startPhys As UInteger, ByVal endPhys As UInteger) As UInteger
+    Dim cur As UInteger = startPhys
+    While cur + 20 <= endPhys
+        Dim p As UByte Ptr = Cast(UByte Ptr, KERNEL_VIRT_BASE + cur)
+        If p[0] = 82 And p[1] = 83 And p[2] = 68 And p[3] = 32 And _
+           p[4] = 80 And p[5] = 84 And p[6] = 82 And p[7] = 32 Then
+            If Acpi_CheckSum20(p) <> 0 Then
+                Return *Cast(UInteger Ptr, p + 16) ' RsdtAddress
+            End If
+        End If
+        cur += 16
+    Wend
+    Return 0
+End Function
+
+Function Acpi_FindRsdt() As UInteger
+    Dim ebdaSeg As UShort = *Cast(UShort Ptr, KERNEL_VIRT_BASE + &h040E)
+    Dim ebdaPhys As UInteger = CUInt(ebdaSeg) Shl 4
+    If ebdaPhys >= &h00080000 And ebdaPhys < &h000A0000 Then
+        Dim r1 As UInteger = Acpi_ScanRsdpRange(ebdaPhys, ebdaPhys + 1024)
+        If r1 <> 0 Then Return r1
+    End If
+    Return Acpi_ScanRsdpRange(&h000E0000, &h00100000)
+End Function
+
+Sub Acpi_TryPowerOff()
+    Dim rsdtPhys As UInteger = Acpi_FindRsdt()
+    If rsdtPhys = 0 Then Exit Sub
+
+    Dim hdr(0 To 35) As UByte
+    Acpi_ReadBytes(rsdtPhys, @hdr(0), 36)
+    If hdr(0) <> 82 Or hdr(1) <> 83 Or hdr(2) <> 68 Or hdr(3) <> 84 Then Exit Sub ' "RSDT"
+
+    Dim rsdtLen As UInteger = *Cast(UInteger Ptr, @hdr(4))
+    If rsdtLen < 40 Or rsdtLen > 65536 Then Exit Sub
+
+    Dim entryCount As UInteger = (rsdtLen - 36) \ 4
+    If entryCount > 128 Then entryCount = 128
+
+    Dim fadtPhys As UInteger = 0
+    For i As UInteger = 0 To entryCount - 1
+        Dim tblPhys As UInteger = 0
+        Acpi_ReadBytes(rsdtPhys + 36 + (i * 4), Cast(UByte Ptr, @tblPhys), 4)
+        If tblPhys <> 0 Then
+            Dim sig(0 To 3) As UByte
+            Acpi_ReadBytes(tblPhys, @sig(0), 4)
+            If sig(0) = 70 And sig(1) = 65 And sig(2) = 67 And sig(3) = 80 Then ' "FACP"
+                fadtPhys = tblPhys
+                Exit For
+            End If
+        End If
+    Next
+    If fadtPhys = 0 Then Exit Sub
+
+    Dim fadt(0 To 115) As UByte
+    Acpi_ReadBytes(fadtPhys, @fadt(0), 116)
+    Dim dsdtPhys   As UInteger = *Cast(UInteger Ptr, @fadt(40))
+    Dim smiCmd     As UInteger = *Cast(UInteger Ptr, @fadt(48))
+    Dim acpiEnable As UByte    = fadt(52)
+    Dim pm1aCnt    As UInteger = *Cast(UInteger Ptr, @fadt(64))
+    Dim pm1bCnt    As UInteger = *Cast(UInteger Ptr, @fadt(68))
+    If pm1aCnt = 0 Or pm1aCnt >= &h10000 Or dsdtPhys = 0 Then Exit Sub
+
+    ' Read DSDT header and scan AML payload for static _S5_ package
+    Acpi_ReadBytes(dsdtPhys, @hdr(0), 36)
+    If hdr(0) <> 68 Or hdr(1) <> 83 Or hdr(2) <> 68 Or hdr(3) <> 84 Then Exit Sub ' "DSDT"
+    Dim dsdtLen As UInteger = *Cast(UInteger Ptr, @hdr(4))
+    If dsdtLen < 44 Then Exit Sub
+    If dsdtLen > 262144 Then dsdtLen = 262144
+
+    Dim foundS5 As Integer = 0
+    Dim slpTypA As UByte = 0
+    Dim slpTypB As UByte = 0
+    Dim scanOff As UInteger = 36
+
+    While scanOff < dsdtLen And foundS5 = 0
+        Dim chunkLen As UInteger = dsdtLen - scanOff
+        If chunkLen > 4096 Then chunkLen = 4096
+        Acpi_ReadBytes(dsdtPhys + scanOff, @FileIoBuf(0), chunkLen)
+
+        Dim i As UInteger = 1
+        While i + 12 < chunkLen
+            If FileIoBuf(i) = 95 And FileIoBuf(i + 1) = 83 And FileIoBuf(i + 2) = 53 And FileIoBuf(i + 3) = 95 Then ' "_S5_"
+                Dim validPrefix As Integer = 0
+                If FileIoBuf(i - 1) = &h08 Then
+                    validPrefix = 1
+                ElseIf i >= 2 AndAlso FileIoBuf(i - 2) = &h08 And FileIoBuf(i - 1) = &h5C Then
+                    validPrefix = 1
+                End If
+                If validPrefix <> 0 And FileIoBuf(i + 4) = &h12 Then ' PackageOp
+                    Dim posIdx As UInteger = i + 5
+                    Dim pkgLenBytes As UInteger = CUInt(FileIoBuf(posIdx) Shr 6) + 1
+                    posIdx += pkgLenBytes + 1 ' skip PkgLength + NumElements
+                    If posIdx + 4 < chunkLen Then
+                        Dim okA As Integer = 0
+                        If FileIoBuf(posIdx) = &h0A Then
+                            slpTypA = FileIoBuf(posIdx + 1) : posIdx += 2 : okA = 1
+                        ElseIf FileIoBuf(posIdx) = &h00 Then
+                            slpTypA = 0 : posIdx += 1 : okA = 1
+                        ElseIf FileIoBuf(posIdx) = &h01 Then
+                            slpTypA = 1 : posIdx += 1 : okA = 1
+                        End If
+                        If okA <> 0 Then
+                            slpTypB = slpTypA
+                            If FileIoBuf(posIdx) = &h0A Then
+                                slpTypB = FileIoBuf(posIdx + 1)
+                            ElseIf FileIoBuf(posIdx) = &h00 Then
+                                slpTypB = 0
+                            ElseIf FileIoBuf(posIdx) = &h01 Then
+                                slpTypB = 1
+                            End If
+                            foundS5 = 1
+                            Exit While
+                        End If
+                    End If
+                End If
+            End If
+            i += 1
+        Wend
+        If chunkLen < 4096 Then Exit While
+        scanOff += (4096 - 32)
+    Wend
+
+    If foundS5 = 0 Then Exit Sub
+
+    ' Enable ACPI mode if SCI_EN (bit 0) is not already set
+    If (InW(CUShort(pm1aCnt)) And 1) = 0 Then
+        If smiCmd <> 0 And smiCmd < &h10000 And acpiEnable <> 0 Then
+            OutB(CUShort(smiCmd), acpiEnable)
+            For w As UInteger = 0 To 500000
+                If (InW(CUShort(pm1aCnt)) And 1) <> 0 Then Exit For
+                IoWait()
+            Next
+        End If
+    End If
+
+    Cpu_DisableInterrupts()
+    OutW(CUShort(pm1aCnt), (CUShort(slpTypA) Shl 10) Or &h2000)
+    If pm1bCnt <> 0 And pm1bCnt < &h10000 Then
+        OutW(CUShort(pm1bCnt), (CUShort(slpTypB) Shl 10) Or &h2000)
+    End If
+    For d As UInteger = 0 To 200000 : IoWait() : Next
+End Sub
+
+Sub Sys_PreparePowerTransition()
+    ' Silence active audio DMA/codec before closing tasks
+    If AudioPresent <> 0 AndAlso AudioCur.StopFn <> 0 Then
+        Dim fnStp As Sub cdecl ()
+        fnStp = Cast(Any Ptr, AudioCur.StopFn)
+        fnStp()
+    End If
+
+    ' Terminate any remaining user/background tasks and reclaim handles
+    For i As Integer = 1 To MAX_TASKS - 1
+        If Tasks(i).State <> TASK_UNUSED And Tasks(i).State <> TASK_DEAD Then
+            Task_Kill(i)
+        End If
+    Next
+    Sched_ReapDeadTasks()
+
+    ' Flush primary IDE drive cache & spin down floppy motor
+    If AtaPresent <> 0 Then
+        If Ata_WaitNotBusy() <> 0 Then
+            OutB(ATA_CMD, ATA_CMD_FLUSH)
+            Ata_WaitNotBusy()
+        End If
+    End If
+    If FdcMotorRunning <> 0 Then
+        OutB(&h3F2, &h0C)
+        FdcMotorRunning = 0
+    End If
+
+    SchedEnabled = 0
+End Sub
+
+Sub Sys_Shutdown()
+    Sys_PreparePowerTransition()
+
+    ' 1. Real ATX hardware: ACPI S5 soft power-off
+    Acpi_TryPowerOff()
+
+    ' 2. Emulator fallback power-off ports (QEMU, Bochs/PCem, VirtualBox)
+    Cpu_DisableInterrupts()
+    OutW(&h604,  &h2000)
+    OutW(&hB004, &h2000)
+    OutW(&h4004, &h3400)
+    For d As UInteger = 0 To 200000 : IoWait() : Next
+
+    ' 3. AT-era / unsupported power-off fallback
+    VCon_PrintLine(0, @"It is now safe to power down Home.")
+    Do
+        Cpu_DisableInterrupts()
+        Cpu_Halt()
+    Loop
+End Sub
+
+Sub Sys_Cycle()
+    Sys_PreparePowerTransition()
+    Cpu_DisableInterrupts()
+
+    ' 1. 8042 PS/2 keyboard controller CPU reset pulse
+    For w As UInteger = 0 To 100000
+        If (InB(&h64) And &h02) = 0 Then Exit For
+    Next
+    OutB(&h64, &hFE)
+    For d As UInteger = 0 To 200000 : IoWait() : Next
+
+    ' 2. PCI/ICH chipset reset register (0xCF9)
+    OutB(&hCF9, &h02) : IoWait()
+    OutB(&hCF9, &h06)
+    For d As UInteger = 0 To 200000 : IoWait() : Next
+
+    ' 3. Universal x86 fallback: Null-IDT triple fault
+    IdtDescriptor.Limit = 0
+    IdtDescriptor.Base  = 0
+    idt_load(Cast(UInteger, @IdtDescriptor))
+    Asm
+        int 3
+    End Asm
+    Do
+        Cpu_Halt()
+    Loop
+End Sub
+
 #Include Once "hires.bas"
 #Include Once "shell.bas"
 
@@ -6005,6 +6609,7 @@ Sub kernel_main cdecl Alias "kernel_main" ()
     NetModeDhcp = BpNetModeDhcp
 
     ' Flush stale PS/2 byte and initialize PS/2 Mouse (IRQ12)
+    KbdNumLock = 1
     Dim discard As UByte = InB(KBD_DATA_PORT)
     Mouse_Init()
     Serial_Init()
@@ -6047,10 +6652,20 @@ Sub kernel_main cdecl Alias "kernel_main" ()
                     TaskMgr_Render()
                 End If
             End If
-            If keyByte = 0 Then Cpu_Halt()
+            If keyByte = 0 Then
+                If Sched_HasOtherRunnable() <> 0 Then
+                    Sched_Yield()
+                Else
+                    Cpu_Halt()
+                End If
+            End If
         Else
             If keyByte = 0 Then
-                Cpu_Halt()
+                If Sched_HasOtherRunnable() <> 0 Then
+                    Sched_Yield()
+                Else
+                    Cpu_Halt()
+                End If
             ElseIf keyByte = KEY_HOTKEY_TASKMGR Then
                 If GfxActive <> 0 Then Gfx_SuspendForConsole()
                 TaskMgrOpen = 1

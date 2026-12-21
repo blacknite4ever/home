@@ -73,6 +73,7 @@ End Type
 Dim Shared SecBuf(0 To 511) As UByte
 Dim Shared ZeroBuf(0 To 511) As UByte
 Dim Shared DirCopy(0 To 16383) As UByte
+Dim Shared D2Dir(0 To 4095) As UByte
 
 Sub PrintStr(ByVal s As ZString Ptr)
     hxp_syscall3(SYS_PRINT, Cast(UInteger, s), 0, 0)
@@ -210,6 +211,124 @@ Sub InstallFloorFromRamdisk(ByVal fid As UByte, ByVal rdStartLba As UInteger, By
     WriteFloorMetadata(fid, dstStartLba, dstTotalSecs, dstDirSecs, dstNextFree, fName)
 End Sub
 
+
+Function NamesEqual32(ByVal a As UByte Ptr, ByVal b As UByte Ptr) As Integer
+    For i As Integer = 0 To 31
+        If a[i] <> b[i] Then Return 0
+        If a[i] = 0 Then Return 1
+    Next
+    Return 1
+End Function
+
+Sub InstallDisk2Apps(ByVal dstStartLba As UInteger, ByVal dstTotalSecs As UInteger)
+    PrintStr(@!"\nOptional: Disk 2 contains graphical & media apps (CALC, CANVAS, DAVENPORT, PLAY).\n")
+    PrintStr(@"Insert Disk 2 (home-disk2-utility.img) into A: and press [Y] to install, or [N] to finish: ")
+    Dim k As UByte = WaitKey()
+    PrintStr(@!"\n")
+    If k <> 89 And k <> 121 Then Exit Sub
+
+    ' Verify Disk 2 (HOUSEFS1 + APPS_D2) with retry loop if Disk 1 is still in A:
+    Do
+        PrintStr(@!"Reading Disk 2 from A:...\n")
+        If hxp_syscall3(SYS_DISK_READ_SEC, &hFE, 0, Cast(UInteger, @SecBuf(0))) = 0 Then
+            Dim d2sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, @SecBuf(0))
+            If d2sb->Magic(0) = 72 And d2sb->Magic(1) = 79 And d2sb->Magic(2) = 85 And d2sb->Magic(3) = 83 _
+               And d2sb->FloorName(0) = 65 And d2sb->FloorName(1) = 80 And d2sb->FloorName(2) = 80 And d2sb->FloorName(3) = 83 Then
+                Exit Do
+            End If
+        End If
+        PrintStr(@"Disk 2 (APPS_D2) not detected in A:. Swap floppies and press [Y] to retry, or [N] to skip: ")
+        k = WaitKey()
+        PrintStr(@!"\n")
+        If k <> 89 And k <> 121 Then Exit Sub
+    Loop
+
+    Dim d2sb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, @SecBuf(0))
+    Dim d2DirStart As UInteger = d2sb->DirStartSector
+    Dim d2DirSecs  As UInteger = d2sb->DirSectorCount
+    If d2DirSecs > 8 Then d2DirSecs = 8
+
+    ' Read Disk 2 directory into D2Dir
+    ZeroBufBytes(@D2Dir(0), 4096)
+    For s As UInteger = 0 To d2DirSecs - 1
+        If hxp_syscall3(SYS_DISK_READ_SEC, &hFE, d2DirStart + s, Cast(UInteger, @D2Dir(s * 512))) <> 0 Then
+            PrintStr(@!"Error reading Disk 2 directory. Skipping Disk 2.\n")
+            Exit Sub
+        End If
+    Next
+
+    ' Reload C: Basement Floor superblock & directory so we can append Disk 2 apps
+    If hxp_syscall3(SYS_DISK_READ_SEC, 0, dstStartLba, Cast(UInteger, @SecBuf(0))) <> 0 Then
+        PrintStr(@!"Error reading C: Basement superblock.\n")
+        Exit Sub
+    End If
+    Dim csb As HouseFsSuperblock Ptr = Cast(HouseFsSuperblock Ptr, @SecBuf(0))
+    Dim dstDirSecs  As UInteger = csb->DirSectorCount
+    Dim dstNextFree As UInteger = csb->NextFreeSector
+    If dstDirSecs > 32 Then dstDirSecs = 32
+
+    ZeroBufBytes(@DirCopy(0), dstDirSecs * 512)
+    For s As UInteger = 0 To dstDirSecs - 1
+        hxp_syscall3(SYS_DISK_READ_SEC, 0, dstStartLba + 1 + s, Cast(UInteger, @DirCopy(s * 512)))
+    Next
+
+    Dim srcEnt As HouseFsEntry Ptr = Cast(HouseFsEntry Ptr, @D2Dir(0))
+    Dim dstEnt As HouseFsEntry Ptr = Cast(HouseFsEntry Ptr, @DirCopy(0))
+    Dim maxSrc As Integer = CInt(d2DirSecs) * 8
+    Dim maxDst As Integer = CInt(dstDirSecs) * 8
+    Dim installedCnt As UInteger = 0
+
+    For i As Integer = 0 To maxSrc - 1
+        If (srcEnt[i].Flags And HFS_FLAG_IN_USE) <> 0 And srcEnt[i].SectorCount > 0 Then
+            ' Find matching name or first free slot in C: Basement directory
+            Dim slotIdx As Integer = -1
+            For j As Integer = 0 To maxDst - 1
+                If (dstEnt[j].Flags And HFS_FLAG_IN_USE) <> 0 Then
+                    If dstEnt[j].RoomId = srcEnt[i].RoomId And NamesEqual32(@dstEnt[j].NameBuf(0), @srcEnt[i].NameBuf(0)) <> 0 Then
+                        slotIdx = j
+                        Exit For
+                    End If
+                ElseIf slotIdx < 0 Then
+                    slotIdx = j
+                End If
+            Next
+            If slotIdx < 0 Or (dstNextFree + srcEnt[i].SectorCount) > dstTotalSecs Then
+                PrintStr(@!"Warning: Basement full, stopping Disk 2 install.\n")
+                Exit For
+            End If
+
+            PrintStr(@"  Installing UTILITY:")
+            PrintStr(Cast(ZString Ptr, @srcEnt[i].NameBuf(0)))
+            PrintStr(@!"...\n")
+
+            Dim srcRel As UInteger = srcEnt[i].StartSector
+            Dim cnt    As UInteger = srcEnt[i].SectorCount
+            Dim okRead As Integer = 1
+            For secIdx As UInteger = 0 To cnt - 1
+                If hxp_syscall3(SYS_DISK_READ_SEC, &hFE, srcRel + secIdx, Cast(UInteger, @SecBuf(0))) <> 0 Then
+                    okRead = 0
+                    Exit For
+                End If
+                hxp_syscall3(SYS_DISK_WRITE_SEC, 0, dstStartLba + dstNextFree + secIdx, Cast(UInteger, @SecBuf(0)))
+            Next
+
+            If okRead <> 0 Then
+                dstEnt[slotIdx] = srcEnt[i]
+                dstEnt[slotIdx].StartSector = dstNextFree
+                dstNextFree += cnt
+                installedCnt += 1
+            Else
+                PrintStr(@!"  [ERROR] Read error on A:, skipped file.\n")
+            End If
+        End If
+    Next
+
+    WriteFloorMetadata(0, dstStartLba, dstTotalSecs, dstDirSecs, dstNextFree, @"BASEMENT")
+    PrintStr(@"Disk 2 complete! Installed ")
+    PrintUInt(installedCnt)
+    PrintStr(@!" graphical/media apps to UTILITY:.\n")
+End Sub
+
 Sub hxp_main cdecl Alias "hxp_main" ()
     hxp_syscall3(SYS_CLEAR, 0, 0, 0)
     PrintStr(@!"=== HOME UTILITY:INSTALL.HXP (Complete Floppy-to-HDD Installer) ===\n")
@@ -289,6 +408,8 @@ Sub hxp_main cdecl Alias "hxp_main" ()
     PrintStr(@!"[5/5] Formatting Attic & External Floors...\n")
     FormatEmptyFloor(2, lba2, f2Secs, @"ATTIC")
     FormatEmptyFloor(3, lba3, f3Secs, @"EXTERNAL")
+
+    InstallDisk2Apps(lba0, f0Secs)
 
     Dim mounted As UInteger = hxp_syscall3(SYS_REMOUNT_HFS, 0, 0, 0)
     PrintStr(@"Installation complete! Mounted ")

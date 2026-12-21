@@ -559,6 +559,12 @@ End Sub
 
 Function HiRes_Enable() As Integer
     If HiResActive <> 0 Then Return 1
+    For t As Integer = 1 To MAX_TASKS - 1
+        If Tasks(t).State <> TASK_UNUSED And Tasks(t).State <> TASK_DEAD Then
+            VCon_PrintLine(0, @"Close running tasks (Alt+T) before switching console mode.")
+            Return 0
+        End If
+    Next
     If HiResAvailable = 0 Then
         If HiRes_Detect() = 0 Then Return 0
     End If
@@ -609,6 +615,12 @@ End Function
 
 Sub HiRes_Disable()
     If HiResActive = 0 Then Exit Sub
+    For t As Integer = 1 To MAX_TASKS - 1
+        If Tasks(t).State <> TASK_UNUSED And Tasks(t).State <> TASK_DEAD Then
+            VCon_PrintLine(0, @"Close running tasks (Alt+T) before switching console mode.")
+            Exit Sub
+        End If
+    Next
 
     Dim buf As UShort Ptr = Tasks(0).VConBuf
     For r As Integer = 0 To VGA_ROWS - 1
@@ -636,34 +648,60 @@ Sub HiRes_Disable()
 End Sub
 
 ' ============================================================================
-' Game Graphics ABI Backend (Mode 13h 320x200x8 & VBE 640x480x32/16)
+' Game Graphics ABI Backend (Mode 13h, VBE 640x480x32/16, 800x600x8, 1024x768x8)
+' Per-task graphics state allows concurrent graphical apps & clean Alt+T/Alt+Tab
 ' ============================================================================
 #define GFX_LFB_VIRT            &hE1000000
 #define GFX_MODE_NONE           0
 #define GFX_MODE_13H            1
 #define GFX_MODE_640X480        2
+#define GFX_MODE_800X600X8      3
+#define GFX_MODE_1024X768X8     4
 
-Dim Shared GfxSavedHiRes  As UByte
-Dim Shared GfxVbeModeNum  As UShort
-Dim Shared GfxVbeBpp      As UByte
-Dim Shared GfxVbePitch    As UInteger
-Dim Shared GfxVbeLfbPhys  As UInteger
-Dim Shared GfxMappedPages As UInteger
-Dim Shared GfxPaletteSet  As UByte
-Dim Shared GfxPalette(0 To 767) As UByte
+Dim Shared GfxSavedHiRes   As UByte
+Dim Shared GfxVbeModeNum   As UShort
+Dim Shared GfxVbeBpp       As UByte
+Dim Shared GfxVbeIsBanked  As UByte
+Dim Shared GfxVbeW         As UInteger
+Dim Shared GfxVbeH         As UInteger
+Dim Shared GfxVbePitch     As UInteger
+Dim Shared GfxVbeLfbPhys   As UInteger
+Dim Shared GfxVbeWinGranKb As UInteger
+Dim Shared GfxMappedPhys   As UInteger
+Dim Shared GfxMappedPages  As UInteger
+
+Dim Shared TaskGfxMode(0 To MAX_TASKS - 1)             As UByte
+Dim Shared TaskGfxPalSet(0 To MAX_TASKS - 1)           As UByte
+Dim Shared TaskGfxLastSrc(0 To MAX_TASKS - 1)          As UInteger
+Dim Shared TaskGfxPal(0 To MAX_TASKS - 1, 0 To 767)    As UByte
 
 Sub Gfx_InitState()
-    GfxOwnerTask   = -1
-    GfxMode        = GFX_MODE_NONE
-    GfxActive      = 0
-    GfxSavedHiRes  = 0
-    GfxVbeModeNum  = 0
-    GfxVbeBpp      = 0
-    GfxVbePitch    = 0
-    GfxVbeLfbPhys  = 0
-    GfxMappedPages = 0
-    GfxPaletteSet  = 0
+    GfxOwnerTask    = -1
+    GfxMode         = GFX_MODE_NONE
+    GfxActive       = 0
+    GfxSavedHiRes   = 0
+    GfxVbeModeNum   = 0
+    GfxVbeBpp       = 0
+    GfxVbeIsBanked  = 0
+    GfxVbeW         = 0
+    GfxVbeH         = 0
+    GfxVbePitch     = 0
+    GfxVbeLfbPhys   = 0
+    GfxVbeWinGranKb = 64
+    GfxMappedPhys   = 0
+    GfxMappedPages  = 0
+    For i As Integer = 0 To MAX_TASKS - 1
+        TaskGfxMode(i)    = GFX_MODE_NONE
+        TaskGfxPalSet(i)  = 0
+        TaskGfxLastSrc(i) = 0
+    Next
 End Sub
+
+Function Gfx_TaskHasMode(ByVal tid As Integer) As Integer
+    If tid < 0 Or tid >= MAX_TASKS Then Return 0
+    If TaskGfxMode(tid) <> GFX_MODE_NONE Then Return 1
+    Return 0
+End Function
 
 Sub HiRes_ReenterVideoMode()
     If HiResActive = 0 Then Exit Sub
@@ -672,6 +710,9 @@ Sub HiRes_ReenterVideoMode()
     regs.ebx = CUInt(HiResModeNum)
     If HiResIsBanked = 0 Then regs.ebx = regs.ebx Or &h4000
     bios_int10(@regs)
+    While (InB(&h64) And 1) <> 0
+        Dim junk As UByte = InB(&h60)
+    Wend
     If HiResBpp = 8 Then Vga_ProgramPalette16()
     HiResCurBank    = -1
     HiResShadowMode = 0
@@ -679,8 +720,19 @@ Sub HiRes_ReenterVideoMode()
     HiResCurCol     = -1
 End Sub
 
-Function Gfx_Detect640x480() As Integer
-    If GfxVbeModeNum <> 0 Then Return 1
+Function Gfx_DetectVbeMode(ByVal reqMode As UByte, ByRef outNum As UShort, ByRef outBpp As UByte, ByRef outBanked As UByte, ByRef outPitch As UInteger, ByRef outLfb As UInteger, ByRef outGranKb As UInteger, ByRef outWidth As UInteger, ByRef outHeight As UInteger) As Integer
+    Dim targetW As UShort = 0
+    Dim targetH As UShort = 0
+    Dim want8   As Integer = 0
+    If reqMode = GFX_MODE_640X480 Then
+        targetW = 640 : targetH = 480 : want8 = 0
+    ElseIf reqMode = GFX_MODE_800X600X8 Then
+        targetW = 800 : targetH = 600 : want8 = 1
+    ElseIf reqMode = GFX_MODE_1024X768X8 Then
+        targetW = 1024 : targetH = 768 : want8 = 1
+    Else
+        Return 0
+    End If
 
     Dim vbeInfo As UByte Ptr = Cast(UByte Ptr, VBE_INFO_VIRT)
     MemZero32(Cast(UInteger Ptr, vbeInfo), 128)
@@ -716,29 +768,45 @@ Function Gfx_Detect640x480() As Integer
         If (regs.eax And &hFFFF) <> &h004F Then Continue For
 
         Dim attr  As UShort   = *Cast(UShort Ptr, mInfo + 0)
+        Dim gran  As UShort   = *Cast(UShort Ptr, mInfo + 4)
         Dim pitch As UShort   = *Cast(UShort Ptr, mInfo + 16)
         Dim w     As UShort   = *Cast(UShort Ptr, mInfo + 18)
         Dim h     As UShort   = *Cast(UShort Ptr, mInfo + 20)
         Dim bpp   As UByte    = mInfo[25]
         Dim lfb   As UInteger = *Cast(UInteger Ptr, mInfo + 40)
 
-        ' Require supported + graphics + LFB + 640x480
-        If (attr And &h91) <> &h91 Or lfb = 0 Then Continue For
-        If w <> 640 Or h <> 480 Then Continue For
+        If (attr And &h11) <> &h11 Then Continue For
+        If w <> targetW Or h <> targetH Then Continue For
 
+        Dim hasLfb As Integer = IIf((attr And &h80) <> 0 And lfb <> 0, 1, 0)
         Dim score As Integer = 0
-        If bpp = 32 Then
-            score = 2
-        ElseIf bpp = 16 Then
-            score = 1
+
+        If want8 = 0 Then
+            If hasLfb = 0 Then Continue For
+            If bpp = 32 Then
+                score = 2
+            ElseIf bpp = 16 Then
+                score = 1
+            End If
+        Else
+            If bpp <> 8 Then Continue For
+            If hasLfb <> 0 Then
+                score = 2
+            ElseIf gran > 0 Then
+                score = 1
+            End If
         End If
 
         If score > bestScore Then
-            bestScore     = score
-            GfxVbeModeNum = mNum
-            GfxVbeBpp     = bpp
-            GfxVbePitch   = CUInt(pitch)
-            GfxVbeLfbPhys = lfb
+            bestScore = score
+            outNum    = mNum
+            outBpp    = bpp
+            outBanked = IIf(hasLfb <> 0, 0, 1)
+            outPitch  = CUInt(pitch)
+            outLfb    = lfb
+            outGranKb = IIf(gran > 0, CUInt(gran), 64)
+            outWidth  = CUInt(w)
+            outHeight = CUInt(h)
         End If
     Next
 
@@ -746,26 +814,28 @@ Function Gfx_Detect640x480() As Integer
     Return 1
 End Function
 
-Function Gfx_MapLfb() As Integer
-    If GfxVbeLfbPhys = 0 Then Return 0
-    Dim totalBytes As UInteger = GfxVbePitch * 480
+Function Gfx_MapLfb(ByVal lfbPhys As UInteger, ByVal pitch As UInteger, ByVal hPx As UInteger) As Integer
+    If lfbPhys = 0 Then Return 0
+    Dim totalBytes As UInteger = pitch * hPx
     Dim totalPages As UInteger = (totalBytes + PAGE_SIZE - 1) \ PAGE_SIZE
-    If GfxMappedPages >= totalPages Then Return 1
+    If GfxMappedPhys = lfbPhys And GfxMappedPages >= totalPages Then Return 1
     For pg As UInteger = 0 To totalPages - 1
         Dim vAddr As UInteger = GFX_LFB_VIRT + (pg * PAGE_SIZE)
-        Dim pAddr As UInteger = GfxVbeLfbPhys + (pg * PAGE_SIZE)
+        Dim pAddr As UInteger = lfbPhys + (pg * PAGE_SIZE)
         If Vmm_MapPage(KernelPdVirt, vAddr, pAddr, PAGE_WRITABLE) = 0 Then Return 0
         Vmm_SyncKernelPde(vAddr)
     Next
+    GfxMappedPhys  = lfbPhys
     GfxMappedPages = totalPages
     Return 1
 End Function
 
-Sub Gfx_ProgramPaletteHw(ByVal startIdx As UInteger, ByVal count As UInteger)
+Sub Gfx_ProgramPaletteHw(ByVal tid As Integer, ByVal startIdx As UInteger, ByVal count As UInteger)
+    If tid < 0 Or tid >= MAX_TASKS Then Exit Sub
     OutB(&h3C8, CUByte(startIdx And &hFF))
     Dim baseOff As UInteger = startIdx * 3
     For i As UInteger = 0 To (count * 3) - 1
-        OutB(&h3C9, GfxPalette(baseOff + i) Shr 2)
+        OutB(&h3C9, TaskGfxPal(tid, baseOff + i) Shr 2)
     Next
 End Sub
 
@@ -774,24 +844,52 @@ Function Gfx_EnterHardwareMode(ByVal modeNum As UByte, ByVal clearScreen As Inte
     If modeNum = GFX_MODE_13H Then
         regs.eax = &h0013
         bios_int10(@regs)
-        If GfxPaletteSet <> 0 Then Gfx_ProgramPaletteHw(0, 256)
         If clearScreen <> 0 Then
             MemZero32(Cast(UInteger Ptr, &hC00A0000), 16000)
         End If
         GfxActive = 1
         Return 1
-    ElseIf modeNum = GFX_MODE_640X480 Then
-        If Gfx_Detect640x480() = 0 Then Return 0
-        If Gfx_MapLfb() = 0 Then Return 0
+    ElseIf modeNum = GFX_MODE_640X480 Or modeNum = GFX_MODE_800X600X8 Or modeNum = GFX_MODE_1024X768X8 Then
+        Dim mNum As UShort, mBpp As UByte, mBanked As UByte
+        Dim mPitch As UInteger, mLfb As UInteger, mGran As UInteger, mW As UInteger, mH As UInteger
+        If Gfx_DetectVbeMode(modeNum, mNum, mBpp, mBanked, mPitch, mLfb, mGran, mW, mH) = 0 Then Return 0
+        If mBanked = 0 Then
+            If Gfx_MapLfb(mLfb, mPitch, mH) = 0 Then Return 0
+        End If
+
         regs.eax = &h4F02
-        regs.ebx = CUInt(GfxVbeModeNum) Or &h4000
+        regs.ebx = CUInt(mNum)
+        If mBanked = 0 Then regs.ebx = regs.ebx Or &h4000
         bios_int10(@regs)
         If (regs.eax And &hFFFF) <> &h004F Then Return 0
+
+        GfxVbeModeNum   = mNum
+        GfxVbeBpp       = mBpp
+        GfxVbeIsBanked  = mBanked
+        GfxVbePitch     = mPitch
+        GfxVbeLfbPhys   = mLfb
+        GfxVbeWinGranKb = mGran
+        GfxVbeW         = mW
+        GfxVbeH         = mH
+        HiResCurBank    = -1
+
         If clearScreen <> 0 Then
-            For y As Integer = 0 To 479
-                Dim rowDwords As UInteger = IIf(GfxVbeBpp = 32, 640, 320)
-                MemZero32(Cast(UInteger Ptr, GFX_LFB_VIRT + (CUInt(y) * GfxVbePitch)), rowDwords)
-            Next
+            If mBanked <> 0 Then
+                Dim totalBytes As UInteger = mPitch * mH
+                Dim granBytes  As UInteger = mGran * 1024
+                Dim bankCount  As UInteger = (totalBytes + granBytes - 1) \ granBytes
+                For b As UInteger = 0 To bankCount - 1
+                    Vbe_SetBank(CInt(b))
+                    Dim fillN As UInteger = granBytes
+                    If (b * granBytes) + fillN > totalBytes Then fillN = totalBytes - (b * granBytes)
+                    MemZero32(Cast(UInteger Ptr, &hC00A0000), (fillN + 3) Shr 2)
+                Next
+            Else
+                Dim rowDwords As UInteger = (mW * (CUInt(mBpp) Shr 3)) Shr 2
+                For y As UInteger = 0 To mH - 1
+                    MemZero32(Cast(UInteger Ptr, GFX_LFB_VIRT + (y * mPitch)), rowDwords)
+                Next
+            End If
         End If
         GfxActive = 1
         Return 1
@@ -817,46 +915,72 @@ Sub Gfx_SuspendForConsole()
     Gfx_RestoreHardwareConsole()
 End Sub
 
-Sub Gfx_ResumeForTask()
-    If GfxOwnerTask < 0 Or GfxMode = GFX_MODE_NONE Then Exit Sub
-    If GfxActive <> 0 Then Exit Sub
-    Gfx_EnterHardwareMode(GfxMode, 0)
-End Sub
-
 Sub Gfx_RestoreConsole()
-    If GfxOwnerTask < 0 And GfxActive = 0 Then Exit Sub
-    GfxOwnerTask  = -1
-    GfxMode       = GFX_MODE_NONE
-    GfxPaletteSet = 0
+    GfxOwnerTask = -1
+    GfxMode      = GFX_MODE_NONE
     If GfxActive <> 0 Then
         Gfx_RestoreHardwareConsole()
     End If
     If TaskMgrOpen = 0 Then Vga_BlitTask(FocusedTask)
 End Sub
 
+Sub Gfx_ReleaseTask(ByVal tid As Integer)
+    If tid < 0 Or tid >= MAX_TASKS Then Exit Sub
+    TaskGfxMode(tid)    = GFX_MODE_NONE
+    TaskGfxPalSet(tid)  = 0
+    TaskGfxLastSrc(tid) = 0
+    If GfxOwnerTask = tid Then
+        Gfx_RestoreConsole()
+    End If
+End Sub
+
+Sub Gfx_ResumeForTask()
+    Dim tid As Integer = FocusedTask
+    If tid < 0 Or tid >= MAX_TASKS Then Exit Sub
+    Dim reqMode As UByte = TaskGfxMode(tid)
+    If reqMode = GFX_MODE_NONE Then Exit Sub
+
+    If GfxActive = 0 Or GfxOwnerTask <> tid Or GfxMode <> reqMode Then
+        If GfxActive = 0 Then GfxSavedHiRes = HiResActive
+        If Gfx_EnterHardwareMode(reqMode, 0) = 0 Then Exit Sub
+        GfxOwnerTask = tid
+        GfxMode      = reqMode
+    End If
+
+    If TaskGfxPalSet(tid) <> 0 And (reqMode = GFX_MODE_13H Or reqMode = GFX_MODE_800X600X8 Or reqMode = GFX_MODE_1024X768X8) Then
+        Gfx_ProgramPaletteHw(tid, 0, 256)
+    End If
+
+    If TaskGfxLastSrc(tid) <> 0 And Tasks(tid).PdPhys <> 0 Then
+        Dim savedFlags As UInteger = Cpu_SaveFlagsCli()
+        Dim oldCr3 As UInteger = get_cr3()
+        If oldCr3 <> Tasks(tid).PdPhys Then load_cr3(Tasks(tid).PdPhys)
+        Gfx_Blit(tid, TaskGfxLastSrc(tid), 0, Tasks(tid).PdPhys)
+        If oldCr3 <> Tasks(tid).PdPhys Then load_cr3(oldCr3)
+        Cpu_RestoreFlags(savedFlags)
+    End If
+End Sub
+
 Function Gfx_SetMode(ByVal tid As Integer, ByVal reqMode As UInteger) As Integer
+    If tid < 0 Or tid >= MAX_TASKS Then Return -1
     If reqMode = GFX_MODE_NONE Then
-        If GfxOwnerTask = tid Then
-            Gfx_RestoreConsole()
-        End If
+        Gfx_ReleaseTask(tid)
         Return 0
     End If
 
-    If reqMode <> GFX_MODE_13H And reqMode <> GFX_MODE_640X480 Then Return -1
-    If GfxOwnerTask >= 0 And GfxOwnerTask <> tid Then Return -1
+    If reqMode < GFX_MODE_13H Or reqMode > GFX_MODE_1024X768X8 Then Return -1
 
-    If GfxOwnerTask < 0 Then
-        GfxSavedHiRes = HiResActive
-        GfxPaletteSet = 0
-    End If
-
+    If GfxActive = 0 Then GfxSavedHiRes = HiResActive
     If Gfx_EnterHardwareMode(CUByte(reqMode), 1) = 0 Then
-        If GfxOwnerTask < 0 Then GfxSavedHiRes = 0
+        If GfxActive = 0 Then GfxSavedHiRes = 0
         Return -1
     End If
 
-    GfxOwnerTask = tid
-    GfxMode      = CUByte(reqMode)
+    TaskGfxMode(tid)    = CUByte(reqMode)
+    TaskGfxPalSet(tid)  = 0
+    TaskGfxLastSrc(tid) = 0
+    GfxOwnerTask        = tid
+    GfxMode             = CUByte(reqMode)
     Return 0
 End Function
 
@@ -872,15 +996,25 @@ Sub Gfx_WaitVsync()
 End Sub
 
 Function Gfx_Blit(ByVal tid As Integer, ByVal userSrc As UInteger, ByVal flags As UInteger, ByVal pdPhys As UInteger) As Integer
-    If GfxOwnerTask <> tid Or GfxMode = GFX_MODE_NONE Then Return -1
+    If tid < 0 Or tid >= MAX_TASKS Then Return -1
+    Dim tMode As UByte = TaskGfxMode(tid)
+    If tMode = GFX_MODE_NONE Then Return -1
 
-    Dim byteLen As UInteger = IIf(GfxMode = GFX_MODE_13H, 64000, 1228800)
+    Dim byteLen As UInteger = 64000
+    If tMode = GFX_MODE_640X480 Then
+        byteLen = 1228800
+    ElseIf tMode = GFX_MODE_800X600X8 Then
+        byteLen = 480000
+    ElseIf tMode = GFX_MODE_1024X768X8 Then
+        byteLen = 786432
+    End If
     If ValidateUserRange(pdPhys, userSrc, byteLen, 0) = 0 Then Return -1
+    TaskGfxLastSrc(tid) = userSrc
 
-    If GfxActive = 0 Or tid <> FocusedTask Or TaskMgrOpen <> 0 Then Return 0
+    If GfxActive = 0 Or GfxOwnerTask <> tid Or GfxMode <> tMode Or TaskMgrOpen <> 0 Then Return 0
     If (flags And 1) <> 0 Then Gfx_WaitVsync()
 
-    If GfxMode = GFX_MODE_13H Then
+    If tMode = GFX_MODE_13H Then
         Dim dstAddr As UInteger = &hC00A0000
         Asm
             push esi
@@ -896,29 +1030,124 @@ Function Gfx_Blit(ByVal tid As Integer, ByVal userSrc As UInteger, ByVal flags A
         Return 0
     End If
 
-    ' Mode 2: 640x480x32 (native 32-bpp LFB or 16-bpp RGB565 fallback)
-    If GfxVbeBpp = 32 Then
-        For y As UInteger = 0 To 479
-            Dim srcRow As UInteger = userSrc + (y * 2560)
-            Dim dstRow As UInteger = GFX_LFB_VIRT + (y * GfxVbePitch)
+    Dim maxY   As UInteger = GfxVbeH - 1
+    Dim yStart As UInteger = (flags Shr 8) And &hFFF
+    Dim yCount As UInteger = (flags Shr 20) And &hFFF
+    Dim yEnd   As UInteger = maxY
+    If yCount > 0 Then
+        If yStart > maxY Then Return 0
+        yEnd = yStart + yCount - 1
+        If yEnd > maxY Then yEnd = maxY
+    Else
+        yStart = 0
+    End If
+
+    If tMode = GFX_MODE_800X600X8 Or tMode = GFX_MODE_1024X768X8 Then
+        If GfxVbeIsBanked <> 0 Then
+            Dim granBytes As UInteger = GfxVbeWinGranKb * 1024
+            For y As UInteger = yStart To yEnd
+                Dim linOff As UInteger = y * GfxVbePitch
+                Dim srcPtr As UInteger = userSrc + (y * GfxVbeW)
+                Dim remPx  As UInteger = GfxVbeW
+                While remPx > 0
+                    Dim bank  As Integer  = CInt(linOff \ granBytes)
+                    Dim inBnk As UInteger = linOff Mod granBytes
+                    Dim chunk As UInteger = granBytes - inBnk
+                    If chunk > remPx Then chunk = remPx
+                    Vbe_SetBank(bank)
+                    Dim dstPtr As UInteger = &hC00A0000 + inBnk
+                    Asm
+                        push esi
+                        push edi
+                        mov esi, [srcPtr]
+                        mov edi, [dstPtr]
+                        mov ecx, [chunk]
+                        cld
+                        rep movsb
+                        pop edi
+                        pop esi
+                    End Asm
+                    linOff += chunk
+                    srcPtr += chunk
+                    remPx  -= chunk
+                Wend
+            Next
+        ElseIf GfxVbePitch = GfxVbeW Then
+            Dim srcAddr As UInteger = userSrc + (yStart * GfxVbeW)
+            Dim dstAddr As UInteger = GFX_LFB_VIRT + (yStart * GfxVbeW)
+            Dim dwords  As UInteger = (((yEnd - yStart) + 1) * GfxVbeW) Shr 2
             Asm
                 push esi
                 push edi
-                mov esi, [srcRow]
-                mov edi, [dstRow]
-                mov ecx, 640
+                mov esi, [srcAddr]
+                mov edi, [dstAddr]
+                mov ecx, [dwords]
                 cld
                 rep movsd
                 pop edi
                 pop esi
             End Asm
-        Next
+        Else
+            Dim rowDwords As UInteger = GfxVbeW Shr 2
+            For y As UInteger = yStart To yEnd
+                Dim srcRow As UInteger = userSrc + (y * GfxVbeW)
+                Dim dstRow As UInteger = GFX_LFB_VIRT + (y * GfxVbePitch)
+                Asm
+                    push esi
+                    push edi
+                    mov esi, [srcRow]
+                    mov edi, [dstRow]
+                    mov ecx, [rowDwords]
+                    cld
+                    rep movsd
+                    pop edi
+                    pop esi
+                End Asm
+            Next
+        End If
+        Return 0
+    End If
+
+    If GfxVbeBpp = 32 Then
+        If GfxVbePitch = 2560 Then
+            Dim srcAddr As UInteger = userSrc + (yStart * 2560)
+            Dim dstAddr As UInteger = GFX_LFB_VIRT + (yStart * 2560)
+            Dim dwords  As UInteger = ((yEnd - yStart) + 1) * 640
+            Asm
+                push esi
+                push edi
+                mov esi, [srcAddr]
+                mov edi, [dstAddr]
+                mov ecx, [dwords]
+                cld
+                rep movsd
+                pop edi
+                pop esi
+            End Asm
+        Else
+            For y As UInteger = yStart To yEnd
+                Dim srcRow As UInteger = userSrc + (y * 2560)
+                Dim dstRow As UInteger = GFX_LFB_VIRT + (y * GfxVbePitch)
+                Asm
+                    push esi
+                    push edi
+                    mov esi, [srcRow]
+                    mov edi, [dstRow]
+                    mov ecx, 640
+                    cld
+                    rep movsd
+                    pop edi
+                    pop esi
+                End Asm
+            Next
+        End If
     Else
-        For y As UInteger = 0 To 479
+        For y As UInteger = yStart To yEnd
             Dim srcPx As UInteger Ptr = Cast(UInteger Ptr, userSrc + (y * 2560))
             Dim dstPx As UShort Ptr   = Cast(UShort Ptr, GFX_LFB_VIRT + (y * GfxVbePitch))
             For x As Integer = 0 To 639
-                dstPx[x] = RgbTo565(srcPx[x])
+                Dim px As UInteger = srcPx[x]
+                dstPx[x] = CUShort((((px Shr 19) And &h1F) Shl 11) Or (((px Shr 10) And &h3F) Shl 5) Or ((px Shr 3) And &h1F))
             Next
         Next
     End If
@@ -926,15 +1155,17 @@ Function Gfx_Blit(ByVal tid As Integer, ByVal userSrc As UInteger, ByVal flags A
 End Function
 
 Function Gfx_SetPalette(ByVal tid As Integer, ByVal startIdx As UInteger, ByVal count As UInteger, ByVal userRgb As UInteger, ByVal pdPhys As UInteger) As Integer
-    If GfxOwnerTask <> tid Or GfxMode <> GFX_MODE_13H Then Return -1
+    If tid < 0 Or tid >= MAX_TASKS Then Return -1
+    Dim tMode As UByte = TaskGfxMode(tid)
+    If tMode <> GFX_MODE_13H And tMode <> GFX_MODE_800X600X8 And tMode <> GFX_MODE_1024X768X8 Then Return -1
     If count = 0 Or startIdx >= 256 Or (startIdx + count) > 256 Then Return -1
 
     Dim byteLen As UInteger = count * 3
-    If CopyFromUser(@GfxPalette(startIdx * 3), userRgb, byteLen, pdPhys) = 0 Then Return -1
-    GfxPaletteSet = 1
+    If CopyFromUser(@TaskGfxPal(tid, startIdx * 3), userRgb, byteLen, pdPhys) = 0 Then Return -1
+    TaskGfxPalSet(tid) = 1
 
-    If GfxActive <> 0 And tid = FocusedTask And TaskMgrOpen = 0 Then
-        Gfx_ProgramPaletteHw(startIdx, count)
+    If GfxActive <> 0 And GfxOwnerTask = tid And TaskMgrOpen = 0 Then
+        Gfx_ProgramPaletteHw(tid, startIdx, count)
     End If
     Return 0
 End Function

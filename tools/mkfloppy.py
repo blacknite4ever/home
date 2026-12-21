@@ -63,6 +63,7 @@ def main():
 
     hxp_cnt = 0
     drv_cnt = 0
+    d2_files = []
     for path in payload_paths:
         fname = os.path.basename(path).upper()
         with open(path, "rb") as f:
@@ -74,12 +75,12 @@ def main():
             b1.add_file(ROOM_DRAWER, fname, data, FLAG_NO_EXEC)
             drv_cnt += 1
         elif fname.endswith(".HXP"):
-            if fname == "MON.HXP" or fname in ENTRY_HXPS:
+            if fname == "MON.HXP" or fname in ENTRY_HXPS or fname in SHELF_HXPS:
                 continue
-            if fname in SHELF_HXPS:
-                b1.add_file(ROOM_SHELF, fname, data, 0)
-            else:
-                b0.add_file(ROOM_UTILITY, fname, data, FLAG_READONLY)
+            if fname in {"CALC.HXP", "CANVAS.HXP", "DAVENPORT.HXP", "PLAY.HXP", "GFXTEST.HXP", "SNDTEST.HXP"}:
+                d2_files.append((fname, data))
+                continue
+            b0.add_file(ROOM_UTILITY, fname, data, FLAG_READONLY)
             hxp_cnt += 1
 
     # Seed default docs, blueprint & TeleBASIC scripts
@@ -161,6 +162,22 @@ def main():
         f"Built {out_flp}: 1.44 MB ({FLOPPY_SECTORS} sectors), "
         f"kernel={len(kernel)} B, apps={hxp_cnt}, drivers={drv_cnt}, "
         f"used={b0.next_free}/{FLOPPY_F0_SECS} (F0) + {b1.next_free}/{FLOPPY_F1_SECS} (F1) sec"
+    )
+
+
+
+    # Build Disk 2: 1.44 MB Graphical & Media Apps Installation Floppy
+    out_d2 = os.path.join(os.path.dirname(out_flp), "home-disk2-utility.img")
+    d2_img = bytearray(FLOPPY_SECTORS * SECTOR_SIZE)
+    d2 = HouseFsFloorBuilder(0, 0, FLOPPY_SECTORS, b"APPS_D2")
+    for fname, data in d2_files:
+        d2.add_file(ROOM_UTILITY, fname, data, FLAG_READONLY)
+    d2.flush(d2_img)
+    with open(out_d2, "wb") as f:
+        f.write(d2_img)
+    print(
+        f"Built {out_d2}: 1.44 MB ({FLOPPY_SECTORS} sectors), "
+        f"apps={len(d2_files)}, used={d2.next_free}/{FLOPPY_SECTORS} sec"
     )
 
 

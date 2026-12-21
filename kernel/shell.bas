@@ -1909,6 +1909,7 @@ Sub Cmd_Help(ByVal argPtr As UByte Ptr)
         Exit Sub
     ElseIf StrEqualsI(p, @"sys") <> 0 Then
         VCon_PrintLine(0, @"System: RUN <F.HXP|F.BAS>, MEM, DISK, PCI, NET [DHCP|IP|DNS], ARP, PING")
+        VCon_PrintLine(0, @"Power:  LEAVE [NOW] (power down) | CYCLE [NOW] (restart)")
         VCon_PrintLine(0, @"Tasks:  SPAWN <clock|counter>, COLOR <fg> [bg] | RESET (Alt+T: Tasks)")
         VCon_PrintLine(0, @"Keys:   Alt+T (TaskMgr) | Alt+N/Tab (Cycle) | Alt+H (Main) | Up/Dn (Hist)")
         Exit Sub
@@ -1918,7 +1919,7 @@ Sub Cmd_Help(ByVal argPtr As UByte Ptr)
     VCon_PrintLine(0, @"  Inspect: LOOK/L [ALL|R:|R:F], GO <ROOM|MAIN>, FIND <txt>, DISK")
     VCon_PrintLine(0, @"  Files:   EDIT <F>, NOTE <F>, WRITE, APPEND, COPY, MOVE, DEL")
     VCon_PrintLine(0, @"  BASIC:   <line> <stmt>, LIST, NEW, LOAD <F>, SAVE <F>, RUN [F.BAS|HXP]")
-    VCon_PrintLine(0, @"  System:  MEM, UPTIME, COLOR <fg> [bg], SPAWN, CLEAR")
+    VCon_PrintLine(0, @"  System:  MEM, UPTIME, COLOR <fg> [bg], LEAVE [NOW], CYCLE [NOW], CLEAR")
     VCon_PrintLine(0, @"  Hotkeys: Alt+T (TaskMgr) | Alt+N/Tab (Next) | Alt+H (Main) | Up/Dn (Hist)")
 End Sub
 
@@ -2131,6 +2132,39 @@ Sub Cmd_SerRecv(ByVal argPtr As UByte Ptr)
     VCon_PrintUInt(0, fileLen)
     VCon_Print(0, @" B to ENTRY:")
     VCon_PrintLine(0, Cast(ZString Ptr, @fName(0)))
+End Sub
+
+Function Shell_CountOpenTasks() As Integer
+    Sched_ReapDeadTasks()
+    Dim cnt As Integer = 0
+    For i As Integer = 1 To MAX_TASKS - 1
+        If Tasks(i).State <> TASK_UNUSED And Tasks(i).State <> TASK_DEAD Then
+            cnt += 1
+        End If
+    Next
+    Return cnt
+End Function
+
+Sub Cmd_Leave(ByVal forceNow As Integer)
+    Dim openCnt As Integer = Shell_CountOpenTasks()
+    If openCnt > 0 And forceNow = 0 Then
+        VCon_PrintUInt(0, CUInt(openCnt))
+        VCon_PrintLine(0, @" task(s) still open. Close them (Alt+T) or run 'LEAVE NOW'.")
+        Exit Sub
+    End If
+    VCon_PrintLine(0, @"Leaving Home...")
+    Sys_Shutdown()
+End Sub
+
+Sub Cmd_Cycle(ByVal forceNow As Integer)
+    Dim openCnt As Integer = Shell_CountOpenTasks()
+    If openCnt > 0 And forceNow = 0 Then
+        VCon_PrintUInt(0, CUInt(openCnt))
+        VCon_PrintLine(0, @" task(s) still open. Close them (Alt+T) or run 'CYCLE NOW'.")
+        Exit Sub
+    End If
+    VCon_PrintLine(0, @"Cycling Home...")
+    Sys_Cycle()
 End Sub
 
 Sub Shell_ExecuteLine(ByVal linePtr As UByte Ptr, ByRef outFocusTask As Integer)
@@ -2488,6 +2522,22 @@ Sub Shell_ExecuteLine(ByVal linePtr As UByte Ptr, ByRef outFocusTask As Integer)
         End If
     ElseIf StrEqualsI(p, @"spawn") <> 0 Or StrStartsWithI(p, @"spawn ") <> 0 Then
         VCon_PrintLine(0, @"Usage: SPAWN <clock|counter>")
+    ElseIf StrEqualsI(p, @"leave") <> 0 Then
+        Cmd_Leave(0)
+    ElseIf StrStartsWithI(p, @"leave ") <> 0 Then
+        If StrEqualsI(SkipSpaces(p + 6), @"now") <> 0 Then
+            Cmd_Leave(1)
+        Else
+            VCon_PrintLine(0, @"Usage: LEAVE [NOW]")
+        End If
+    ElseIf StrEqualsI(p, @"cycle") <> 0 Then
+        Cmd_Cycle(0)
+    ElseIf StrStartsWithI(p, @"cycle ") <> 0 Then
+        If StrEqualsI(SkipSpaces(p + 6), @"now") <> 0 Then
+            Cmd_Cycle(1)
+        Else
+            VCon_PrintLine(0, @"Usage: CYCLE [NOW]")
+        End If
     ElseIf StrEqualsI(p, @"help") <> 0 Then
         Cmd_Help(Cast(UByte Ptr, @""))
     ElseIf StrStartsWithI(p, @"help ") <> 0 Then

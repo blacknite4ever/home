@@ -413,14 +413,22 @@ preload_ramdisk:
 
 .rd_have_total:
     mov eax, [rd_total_secs]
-    cmp eax, 16384                      ; Cap at 8 MB (stays below 16 MB INT15 limit)
+    cmp eax, 65536                      ; Cap at 32 MB
     jbe .rd_cap_ok
-    mov eax, 16384
+    mov eax, 65536
     mov [rd_total_secs], eax
 .rd_cap_ok:
     mov [rd_secs_left], eax
     mov dword [rd_lba], 0
-    mov dword [rd_dst_phys], 0x00200000
+    mov dword [rd_base_phys], 0x00200000
+    mov byte [rd_use_unreal], 0
+    cmp eax, 16384
+    jbe .rd_base_ok
+    mov dword [rd_base_phys], 0x01000000 ; Load > 8 MB images at 16 MB..48 MB
+    mov byte [rd_use_unreal], 1
+.rd_base_ok:
+    mov eax, [rd_base_phys]
+    mov [rd_dst_phys], eax
 
 .rd_loop:
     mov eax, [rd_secs_left]
@@ -443,6 +451,9 @@ preload_ramdisk:
     pop cx
     jc .rd_fail
 
+    cmp byte [rd_use_unreal], 0
+    jne .rd_copy_hi
+
     ; Patch 24-bit destination base in int15_gdt (entry 0x18)
     mov eax, [rd_dst_phys]
     mov word [int15_gdt + 0x1A], ax
@@ -458,6 +469,11 @@ preload_ramdisk:
     int 0x15
     pop cx
     jc .rd_fail
+    jmp .rd_copy_done
+
+.rd_copy_hi:
+    call rd_copy_unreal
+.rd_copy_done:
 
     movzx eax, cx
     add [rd_lba], eax
@@ -471,7 +487,45 @@ preload_ramdisk:
     mov es, ax
     mov eax, [rd_total_secs]
     mov dword [es:MEM_INFO_ADDR + 20], eax
+    mov eax, [rd_base_phys]
+    mov dword [es:MEM_INFO_ADDR + 24], eax
 .rd_fail:
+    ret
+
+; Copy CX sectors from 0x00009000 to [rd_dst_phys] (>= 16 MB) via flat 4 GB cache
+rd_copy_unreal:
+    push cx
+    push esi
+    push edi
+    push ds
+    push es
+    cli
+    lgdt [gdt_descriptor]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp $+2
+    mov bx, 0x10
+    mov ds, bx
+    mov es, bx
+    and al, 0xFE
+    mov cr0, eax
+    jmp $+2
+    xor bx, bx
+    mov ds, bx
+    mov es, bx
+    mov esi, 0x00009000
+    mov edi, [rd_dst_phys]
+    movzx ecx, cx
+    shl ecx, 7                          ; sectors * 128 dwords = sectors * 512 bytes
+    cld
+    a32 rep movsd
+    sti
+    pop es
+    pop ds
+    pop edi
+    pop esi
+    pop cx
     ret
 
 ; Read CX sectors from [rd_lba] into 0x0900:0x0000 (CF=0 ok, CF=1 fail)
@@ -523,6 +577,8 @@ rd_read_sectors:
     ret
 
 rd_dst_phys   dd 0x00200000
+rd_base_phys  dd 0x00200000
+rd_use_unreal db 0
 rd_lba        dd 0
 rd_total_secs dd 0
 rd_secs_left  dd 0
